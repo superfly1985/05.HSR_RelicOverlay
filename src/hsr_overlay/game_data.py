@@ -36,6 +36,8 @@ class SnapResult:
     boost: int  # 提升次数 k
     error: float  # |raw - value|
     low_confidence: bool = False  # 偏差超过半个 step，可能看错了档位
+    inferred: bool = False  # 数值没读到，按该词条的基础值反推
+    pending: bool = False  # 面板上的「（+3 可激活）」第 4 条，当前尚未生效
 
     @property
     def rolls(self) -> float:

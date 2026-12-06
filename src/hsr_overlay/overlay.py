@@ -303,13 +303,28 @@ class ReportCard(QWidget):
             x = PAD + col * (colw + gap)
             # 词条名按大类上色，数值保持亮白：颜色编码挂在「是什么属性」上，
             # 数值本身只需要读得清。
-            p.setPen(_stat_color(data, snap.prop))
+            # 两种「不作数」的行要能一眼分开：
+            #   pending  第 4 条「+3 可激活」，名字与数值都压暗，数值后标（+3）
+            #   inferred 数值没读到、按基础值反推，数值加「~」并用青色提示复核
+            name_color = _stat_color(data, snap.prop)
+            if snap.pending:
+                name_color = QColor(name_color)
+                name_color.setAlpha(110)
+            p.setPen(name_color)
             p.drawText(QRect(x, y + row * SUB_ROW_H, colw - 10, 20),
                        Qt.AlignLeft | Qt.AlignVCenter, format_prop(data, snap.prop))
-            p.setPen(CYAN if snap.low_confidence else TEXT)
+
+            value = format_value(data, snap.prop, snap.value)
+            if snap.pending:
+                p.setPen(FAINT)
+                value += "（+3）"
+            elif snap.inferred:
+                p.setPen(CYAN)
+                value = "~" + value
+            else:
+                p.setPen(CYAN if snap.low_confidence else TEXT)
             p.drawText(QRect(x, y + row * SUB_ROW_H, colw, 20),
-                       Qt.AlignRight | Qt.AlignVCenter,
-                       format_value(data, snap.prop, snap.value))
+                       Qt.AlignRight | Qt.AlignVCenter, value)
 
         # 分隔线
         p.setPen(QPen(QColor(255, 255, 255, 22), 1))
@@ -359,11 +374,19 @@ class ReportCard(QWidget):
                            Qt.AlignLeft | Qt.AlignVCenter, b.main_name)
 
             # 副属性标记：按该角色的优势顺序，命中 +1，没有 +0
+            # 「+3 可激活」的那条画暗：它到 +15 一定生效，但现在还没有
             p.setFont(marks_font)
             n = max(1, len(b.marks))
             cell = W_MARK / n
             for j, mark in enumerate(b.marks):
-                p.setPen(_stat_color(data, mark.key) if mark.hit else FAINT)
+                if not mark.hit:
+                    p.setPen(FAINT)
+                elif mark.pending:
+                    color = QColor(_stat_color(data, mark.key))
+                    color.setAlpha(110)
+                    p.setPen(color)
+                else:
+                    p.setPen(_stat_color(data, mark.key))
                 p.drawText(QRect(int(COL_MARK + j * cell), y, int(cell) - 4, 20),
                            Qt.AlignLeft | Qt.AlignVCenter,
                            f"{mark.name}+{1 if mark.hit else 0}")

@@ -21,10 +21,15 @@ SLOT_NAMES: dict[str, str] = {
 
 @dataclass(frozen=True, slots=True)
 class SubStat:
-    """一条副词条。key 为 SRS 词条键，如 CriticalChanceBase。"""
+    """一条副词条。key 为 SRS 词条键，如 CriticalChanceBase。
+
+    pending=True 表示面板上写着「（+3 可激活）」的第 4 条：它在 +0 时还没生效，
+    当前分里不能算，但 +3 之后一定生效、之后还会跟着强化——所以满级区间必须算它。
+    """
 
     key: str
     value: float
+    pending: bool = False
 
 
 @dataclass(slots=True)
@@ -84,6 +89,7 @@ class StatMark:
     key: str
     name: str  # 短名，如 暴伤 / 暴率 / 速度
     hit: bool  # 遗器上确实有这条副词条
+    pending: bool = False  # 这条是「+3 可激活」的第 4 条，还没生效
 
 
 @dataclass(frozen=True, slots=True)

@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,12 +70,18 @@ def build_report(data, chars, spec: dict):
     level = spec["level"]
     main_value = data.main_value(spec["slot"], main_key, level)
     subs, snaps = [], []
-    for prop, value in spec["subs"]:
+    for item in spec["subs"]:
+        prop, value = item[0], item[1]
+        pending = bool(len(item) > 2 and item[2])
         if value <= 0:
-            continue  # 面板上的「（+3 可激活）」词条没有数值，不参与
+            # 面板上「（+3 可激活）」的第 4 条：显示的是它激活后的基础值
+            value = data.rolls[prop].base
+            pending = True
         snap = data.snap(prop, value)
+        if pending:
+            snap = replace(snap, pending=True)
         snaps.append(snap)
-        subs.append(SubStat(key=snap.prop, value=snap.value))
+        subs.append(SubStat(key=snap.prop, value=snap.value, pending=pending))
     relic = Relic(
         relic_id="preview", slot=spec["slot"], set_id="0", level=level,
         rarity=5, main_key=main_key, main_value=main_value, substats=subs,

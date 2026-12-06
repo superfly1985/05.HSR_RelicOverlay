@@ -59,7 +59,7 @@ def fingerprint(relic: Relic) -> tuple:
         relic.level,
         relic.main_key,
         round(relic.main_value, 4),
-        tuple((s.key, round(s.value, 5)) for s in relic.substats),
+        tuple((s.key, round(s.value, 5), s.pending) for s in relic.substats),
     )
 
 

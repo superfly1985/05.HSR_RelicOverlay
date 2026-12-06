@@ -358,3 +358,58 @@ def test_rank_sorts_by_projected_ceiling():
     assert [b.proj_high for b in ranked] == sorted(
         [b.proj_high for b in ranked], reverse=True
     )
+
+
+# ---------------------------------------------------------------- 未激活的第 4 条
+
+
+def with_pending(level: int, active, pending) -> Relic:
+    """在 active 副词条后面挂一条「+3 可激活」的第 4 条。"""
+    relic = multi_relic(level, active)
+    relic.substats.append(SubStat(pending[0], pending[1], pending=True))
+    return relic
+
+
+def test_pending_substat_not_counted_in_current_score():
+    """+0 时第 4 条还没生效，当前分不能因为它变高。"""
+    active = [(CR, 0.0324), (DEF, 0.0432)]
+    plain = score_relic(multi_relic(0, active), FIT_CHAR, MULTI)
+    hung = score_relic(with_pending(0, active, (SPD, 2.0)), FIT_CHAR, MULTI)
+    assert hung.total == pytest.approx(plain.total)
+    assert hung.sub_part == pytest.approx(plain.sub_part)
+
+
+def test_pending_substat_counted_in_projection():
+    """到 +15 它一定生效，所以区间必须把它算进去。
+
+    同时 +3 那次强化是用来**激活**它的，不再让已有词条增长——强化次数要减 1。
+    """
+    active = [(CR, 0.0324), (DEF, 0.0432)]
+    plain = score_relic(multi_relic(0, active), FIT_CHAR, MULTI)
+    hung = score_relic(with_pending(0, active, (SPD, 2.0)), FIT_CHAR, MULTI)
+    assert hung.proj_low > plain.proj_low
+    assert hung.proj_high > plain.proj_high
+    # 手算：raw_full = 0.96 + 2.0→1 次 ×0.4 = 1.36；boosts = 5-1 = 4；max_w = 0.8
+    assert hung.proj_high == pytest.approx(0.5 + 0.5 * (1.36 + 4 * 0.2 * 0.8) / 10)
+    assert hung.proj_low == pytest.approx(0.5 + 0.5 * (1.36 + 4 * 0.1 * 0.0) / 10)
+
+
+def test_pending_substat_gets_a_dim_mark_and_counts():
+    """标记上要留位置（+1），但带 pending 标记，界面据此画暗。"""
+    result = score_relic(with_pending(0, [(CR, 0.0324)], (SPD, 2.0)), FIT_CHAR, MULTI)
+    marks = {m.name: m for m in result.marks}
+    assert marks["速度"].hit is True and marks["速度"].pending is True
+    assert result.hits == 1 + 2  # 主词条暴伤适配 + 暴率 + 速度
+
+
+def test_validate_hits_ignores_pending():
+    """未生效的那条既没有命中也没有强化，不该把次数和顶出区间。"""
+    relic = with_pending(0, [(CR, 0.02592)], (SPD, 2.0))
+    assert validate_hits(relic, MULTI) is None
+
+
+def test_pending_merges_into_total_when_max_level():
+    """满级的遗器上不该还剩「未激活」词条；真出现了就按已生效算，别丢数据。"""
+    relic = with_pending(15, [(CR, 0.0324)], (SPD, 2.0))
+    result = score_relic(relic, FIT_CHAR, MULTI)
+    assert result.total > score_relic(multi_relic(15, [(CR, 0.0324)]), FIT_CHAR, MULTI).total

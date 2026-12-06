@@ -43,8 +43,8 @@ DATA = GameData(
 )
 
 
-def line(text: str, x=0.10, y=0.10, h=0.02) -> OcrLine:
-    return OcrLine(text=text, x=x, y=y, w=0.15, h=h)
+def line(text: str, x=0.10, y=0.10, h=0.02, w=0.15) -> OcrLine:
+    return OcrLine(text=text, x=x, y=y, w=w, h=h)
 
 
 def panel_lines() -> list[OcrLine]:
@@ -209,3 +209,110 @@ def test_no_main_candidate_still_refuses():
     panel = build_relic(lines, DATA)
     assert panel.relic is None
     assert any("主词条" in w for w in panel.warnings)
+
+
+# ---------------------------------------------------------------- 数值缺失与未激活词条
+
+
+def test_value_not_read_inferred_from_base():
+    """「速度 2」这种单字符数值 OCR 会整个漏掉，名字还在就不能丢这条词条。
+
+    +0 的遗器上每条副词条都只有初始那一次 roll（c=1），反推得到的是下界。
+    """
+    lines = [
+        line("躯干", y=0.03),
+        line("等级 +0", y=0.06),
+        line("暴击率 5.2%", y=0.10, h=0.05),
+        line("速度", y=0.18),          # 数值「2」没被识别出来
+        line("攻击力 16.9", y=0.21),
+    ]
+    panel = build_relic(lines, DATA)
+    assert panel.relic is not None
+    subs = {s.prop: s for s in panel.subs}
+    assert "SpeedDelta" in subs, panel.warnings
+    assert subs["SpeedDelta"].value == pytest.approx(2.0)
+    assert subs["SpeedDelta"].inferred is True
+    assert any("速度" in w and "最低档" in w for w in panel.warnings)
+
+
+def test_inferred_value_not_read_is_not_low_confidence():
+    """反推出来的值误差为 0，不该再打「读数偏差偏大」的牌子。"""
+    lines = [
+        line("躯干", y=0.03),
+        line("等级 +0", y=0.06),
+        line("暴击率 5.2%", y=0.10, h=0.05),
+        line("速度", y=0.18),
+    ]
+    panel = build_relic(lines, DATA)
+    snap = next(s for s in panel.subs if s.prop == "SpeedDelta")
+    assert snap.low_confidence is False
+
+
+def test_locked_substat_kept_as_pending():
+    """「攻击力（+3可激活）」是真实的第 4 条，只是还没生效：要留下来并标 pending。
+
+    它右边的数值离得远、名字又被括号撑长，merge_fragments 拼不上，靠
+    _collect_rows 按 y 对齐把两者接起来。
+    """
+    lines = [
+        line("手部", y=0.03),
+        line("等级 +0", y=0.06),
+        line("攻击力 56", y=0.10, h=0.05),
+        line("生命值 3.4%", y=0.18),
+        line("攻击力（+3可激活）", x=0.10, y=0.21),
+        line("16.9", x=0.50, y=0.21, w=0.04),
+    ]
+    panel = build_relic(lines, DATA)
+    assert panel.relic is not None
+    pending = [s for s in panel.relic.substats if s.pending]
+    assert len(pending) == 1 and pending[0].key == "AttackDelta"
+    assert pending[0].value == pytest.approx(16.935)
+
+
+def test_ambiguous_name_without_value_is_not_guessed():
+    """「生命值」有百分比与固定值两版，只有名字时不能猜。"""
+    lines = [
+        line("手部", y=0.03),
+        line("等级 +0", y=0.06),
+        line("攻击力 56", y=0.10, h=0.05),
+        line("生命值", y=0.18),   # 没有数值，无法判断是哪一版
+    ]
+    panel = build_relic(lines, DATA)
+    assert panel.relic is not None
+    keys = [s.key for s in panel.relic.substats]
+    assert keys == []
+    assert any("生命值" in w and "无法判断" in w for w in panel.warnings)
+
+
+def test_main_line_with_recommend_badge():
+    """主词条数值右边挂着「推荐」角标时，「攻击力 6.9% 推荐」也要认出来。
+
+    实机就踩过：正则要求行尾是数值，角标把行尾顶掉了，主词条直接丢失，
+    报出来的是「部位 5 没有主词条 CriticalDamageBase」。
+    """
+    lines = [
+        line("躯干", y=0.03),
+        line("等级 +0", y=0.06),
+        line("暴击率 5.2% 推荐", y=0.10, h=0.05),
+        line("暴击伤害 6.4%", y=0.18),
+    ]
+    panel = build_relic(lines, DATA)
+    assert panel.relic is not None
+    assert panel.relic.main_key == "CriticalChanceBase"
+    assert panel.relic.main_value == pytest.approx(0.05184)
+
+
+def test_pending_row_with_value_merged_in_same_line():
+    """「击破特攻（+3可激活）5.1%」整行被 OCR 读成一行时，也要拆出名字和数值。"""
+    lines = [
+        line("手部", y=0.03),
+        line("等级 +0", y=0.06),
+        line("攻击力 56", y=0.10, h=0.05),
+        line("暴击率（+3可激活）2.6%", y=0.18),
+    ]
+    panel = build_relic(lines, DATA)
+    assert panel.relic is not None
+    pending = [s for s in panel.relic.substats if s.pending]
+    assert len(pending) == 1
+    assert pending[0].key == "CriticalChanceBase"
+    assert pending[0].value == pytest.approx(0.02592)

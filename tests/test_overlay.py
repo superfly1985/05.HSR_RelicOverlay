@@ -354,3 +354,34 @@ def test_wm_hotkey_message_reaches_the_window(app):
     keys.stop()
     holder.close()
     assert fired == ["toggle"], f"WM_HOTKEY 没被处理：{fired}"
+
+
+def test_card_renders_pending_and_inferred(app):
+    """未激活与反推数值都要画出来，且不改变几何（不能出现内容被裁）。"""
+    from dataclasses import replace
+
+    snaps = [DATA.snap("CriticalChanceBase", 0.0324)]
+    snaps.append(replace(DATA.snap("SpeedDelta", 2.0), inferred=True))
+    snaps.append(replace(DATA.snap("AttackDelta", 16.935), pending=True))
+    relic = Relic(
+        relic_id="test-002", slot="1", set_id="0", level=0, rarity=5,
+        main_key="HPDelta", main_value=112.0,
+        substats=[
+            SubStat("CriticalChanceBase", 0.0324),
+            SubStat("SpeedDelta", 2.0),
+            SubStat("AttackDelta", 16.935, pending=True),
+        ],
+    )
+    panel = ParsedPanel(slot="1", set_name="流星追迹的怪盗", level=0, subs=snaps)
+    top = rank_relic(relic, CHARS.values(), DATA, top_n=3)
+    report = RelicReport(relic=relic, panel=panel, top=tuple(top), check=None,
+                         elapsed_ms=1.0, at=0.0)
+
+    card = ReportCard()
+    card.set_data(DATA)
+    card.show_report(report)
+    assert card.height() == card._measure()
+    pixmap = card.grab()          # 真画一遍：绘制里抛异常会在这里直接炸
+    # grab() 给的是设备像素（125% 缩放会放大 1.24 倍），换算回逻辑宽度才算
+    assert pixmap.width() / pixmap.devicePixelRatio() == pytest.approx(CARD_W, abs=1)
+    assert any(m.pending for b in report.top for m in b.marks)

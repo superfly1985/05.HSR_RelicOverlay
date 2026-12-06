@@ -71,13 +71,17 @@ def validate_hits(relic: Relic, data: GameData) -> str | None:
     面板上无法区分初始条数，因此给区间而不是等式：下界按「+3 用于新增」算，
     上界按「+3 也是强化」算。这个区间仍然足够抓错——单条数值被 OCR 读错一位，
     总次数通常直接偏离区间。
+
+    未生效的第 4 条（面板写「+3 可激活」）不参与：它此刻既没有命中也没有强化，
+    算进来只会把和值顶出区间。
     """
+    active = [s for s in relic.substats if not s.pending]
     leveled = min(relic.level, 15)
     rolls_from_level = leveled // 3
-    lo = len(relic.substats) + max(0, rolls_from_level - 1)
-    hi = len(relic.substats) + rolls_from_level
+    lo = len(active) + max(0, rolls_from_level - 1)
+    hi = len(active) + rolls_from_level
     total = 0
-    for sub in relic.substats:
+    for sub in active:
         try:
             total += data.snap(sub.key, sub.value).count
         except Exception:  # noqa: BLE001 吸附失败在打分时会报，这里只查总数
@@ -85,7 +89,7 @@ def validate_hits(relic: Relic, data: GameData) -> str | None:
     if not lo <= total <= hi:
         expect = f"{lo}" if lo == hi else f"{lo}~{hi}"
         return (
-            f"副词条命中次数合计 {total}，按 {len(relic.substats)} 条 + 等级 "
+            f"副词条命中次数合计 {total}，按 {len(active)} 条 + 等级 "
             f"{relic.level} 应为 {expect} —— 可能有数值读错"
         )
     return None
@@ -113,8 +117,12 @@ def _adapter_marks(
     选谁进这 4 个格子：先保证「遗器上真有的有用词条」全部入选（否则会出现
     适配数 4 项却只看到 3 个 +1，自相矛盾），再用该角色权重最高、但遗器上
     没有的词条补满，显示成 +0。
+
+    「+3 可激活」的第 4 条也算「有」——它到 +15 一定生效，藏起来会让人以为
+    这件遗器少一条词条。面板上用暗色画，区分「已生效」与「即将生效」。
     """
     present = {s.key for s in relic.substats}
+    pending = {s.key for s in relic.substats if s.pending}
     order = priority_stats(char)
     have = [k for k in order if k in present]
     lack = [k for k in order if k not in present]
@@ -132,6 +140,7 @@ def _adapter_marks(
             key=key,
             name=(names[i] if bases[i] in dup else bases[i]),
             hit=key in present,
+            pending=key in pending,
         )
         for i, key in enumerate(shown)
     )
@@ -144,12 +153,22 @@ def score_relic(
     data: GameData,
     max_level: int = MAX_RELIC_LEVEL,
 ) -> ScoreBreakdown:
-    """单件遗器对单个角色的评分。"""
+    """单件遗器对单个角色的评分。
+
+    未生效的第 4 条副词条（面板「+3 可激活」）分两处处理：
+      - 当前分不算：+0 时它确实没有给角色任何数值
+      - 满级区间要算：+3 那次强化是**用来激活它**的，之后 4 次才是强化。
+        所以剩下的强化次数要减 1，同时把它激活后的基础值加进副词条那一段。
+        不减这个 1，上界会凭空多出一次强化；不加它的基础值，下界会凭空少一条词条。
+    """
     main_weight = char.main.get(str(relic.slot), {}).get(relic.main_key, 0.0)
     main_part = (relic.level + 1) / 16.0 * main_weight
 
+    active = [s for s in relic.substats if not s.pending]
+    pending = [s for s in relic.substats if s.pending]
+
     raw = 0.0
-    for sub in relic.substats:
+    for sub in active:
         weight = char.weight.get(sub.key, 0.0)
         if weight <= 0:
             continue  # 该角色不吃的词条不参与，也不要求有数值表
@@ -159,17 +178,29 @@ def score_relic(
             )
         raw += data.value_to_rolls(sub.key, sub.value) * weight
 
-    sub_part = raw / char.max_sub if char.max_sub > 0 else 0.0
+    pending_raw = 0.0
+    for sub in pending:
+        weight = char.weight.get(sub.key, 0.0)
+        if weight <= 0 or sub.key not in data.rolls:
+            continue
+        pending_raw += data.value_to_rolls(sub.key, sub.value) * weight
+
+    left = rolls_left(relic.level, max_level)
+    # 满级时未生效的词条必然已经生效，直接并进当前分
+    raw_now = raw + pending_raw if left == 0 else raw
+    sub_part = raw_now / char.max_sub if char.max_sub > 0 else 0.0
     total = 0.5 * main_part + 0.5 * sub_part
 
     # --- 满级区间 ---
     # 主词条到 max_level 时 (L+1)/16 = 1，直接就是权重；副词条按剩余强化次数撑开。
     main_full = main_weight * (max_level + 1) / 16.0
-    left = rolls_left(relic.level, max_level)
     if char.max_sub > 0 and left > 0 and relic.substats:
         weights = [char.weight.get(s.key, 0.0) for s in relic.substats]
-        low_raw = raw + left * 0.1 * min(weights)
-        high_raw = raw + left * 0.2 * max(weights)
+        # 激活未生效词条的那一次强化不产生数值增长，只让一条词条从无到有
+        boosts = max(0, left - len(pending))
+        raw_full = raw + pending_raw
+        low_raw = raw_full + boosts * 0.1 * min(weights)
+        high_raw = raw_full + boosts * 0.2 * max(weights)
         proj_low = 0.5 * main_full + 0.5 * low_raw / char.max_sub
         proj_high = 0.5 * main_full + 0.5 * high_raw / char.max_sub
     else:

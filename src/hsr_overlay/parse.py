@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 
 from .game_data import GameData, SnapError, SnapResult
@@ -34,6 +34,9 @@ AFFIX_LINE = re.compile(
 )
 # 遗器界面里「未激活词条」写成「防御力（+3可激活）」，不是真实数值，必须排除
 LOCKED_MARK = ("可激活", "未激活", "锁定")
+# 主词条数值右侧有时会挂一个「推荐」角标，被 OCR 一起读进同一行，
+# 于是「攻击力 6.9% 推荐」匹配不上词条正则——主词条直接丢失。
+UI_BADGES = ("推荐", "已装备", "新")
 LEVEL_PATTERNS = [
     re.compile(r"[+＋]\s*(\d{1,2})\b"),
     re.compile(r"(\d{1,2})\s*[+＋]\s*$"),  # 详情面板写成「0+」而不是「+0」
@@ -88,6 +91,14 @@ class ParsedPanel:
 
 def normalize(text: str) -> str:
     return text.translate(_NORMALIZE).replace(" ", "").replace("\u3000", "").strip()
+
+
+def clean(text: str) -> str:
+    """归一化 + 去掉 OCR 顺手读进来的 UI 角标（「攻击力 6.9% 推荐」）。"""
+    text = normalize(text)
+    for badge in UI_BADGES:
+        text = text.replace(badge, "")
+    return text
 
 
 _NAME_ONLY = re.compile(r"^[\u4e00-\u9fa5]{2,8}$")
@@ -200,15 +211,132 @@ class AffixHit:
     line: OcrLine
     name: str
     prop: str
-    value: float
-    percent: bool
+    value: float | None = None  # None 表示名字读到了、数值没读到
+    percent: bool = False
+    pending: bool = False  # 面板上标着「（+3 可激活）」，当前未生效
+    inferred: bool = False  # 数值是按该词条基础值反推出来的，不是读到的
+
+
+_BRACKETS = re.compile(r"[（(][^）)]*[）)]")
+
+
+def _split_locked(text: str) -> tuple[str, bool]:
+    """「防御力（+3可激活）」→ ("防御力", True)。"""
+    pending = any(mark in text for mark in LOCKED_MARK)
+    if pending:
+        text = _BRACKETS.sub("", text)
+    return text.strip(), pending
+
+
+def _numeric_partner(line: OcrLine, nums: list[OcrLine], used: set[int]) -> OcrLine | None:
+    """找同一行右侧那个「只有数字」的碎片。
+
+    为什么需要这一步：merge_fragments 只在水平间隙 ≤ x_pair 时才把「词条名」和
+    「数值」拼起来。详情面板右侧的数值列离名字有半个面板宽，词条名还会被
+    「（+3可激活）」这类后缀撑长，间隙一旦超过阈值就拼不上——于是名字和数值
+    各自成行，谁也用不上。这里按 y 对齐、取右侧最近的那个数字碎片补上。
+    """
+    best: OcrLine | None = None
+    for num in nums:
+        if id(num) in used or num.x <= line.x:
+            continue
+        if abs(num.cy - line.cy) > max(line.h, num.h) * 0.7:
+            continue
+        if best is None or num.x < best.x:
+            best = num
+    return best
+
+
+def _collect_rows(
+    scope: list[OcrLine], cluster: list[AffixHit], data: GameData
+) -> tuple[list[AffixHit], list[str]]:
+    """把「词条行」和「只有名字的行」统一成 AffixRow 列表。
+
+    两种真实缺失：
+    1. **数值没读出来**：单个字符（典型是「速度 2」）根本提不出检测框，
+       RapidOCR 直接漏掉。名字还在，就不能把整条词条丢掉——用该词条的
+       最低档数值反推（+0 时 c 一定为 1，得到的是下界，最多差一个 step）。
+    2. **第 4 条副词条带「（+3 可激活）」后缀**：它和数值的间隙更大，
+       同样拼不上。它是真实的第 4 条，只是尚未生效，标成 pending 保留。
+
+    名字对不上唯一词条时不猜（攻击力/生命值/防御力 各有 flat 与 percent 两版），
+    交给 warnings，宁可少一条也不编。
+    """
+    rows: list[AffixHit] = list(cluster)
+    used = {id(h.line) for h in rows}
+    nums = [l for l in scope if _NUM_ONLY.match(normalize(l.text)) and id(l) not in used]
+    warnings: list[str] = []
+
+    for line in scope:
+        if id(line) in used:
+            continue
+        text, pending = _split_locked(clean(line.text))
+        partner = _numeric_partner(line, nums, used)
+        percent = bool(partner and "%" in normalize(partner.text))
+        if partner is None:
+            # 「击破特攻（+3可激活）5.1%」这种：括号被去掉后名字和数值就在一行里了
+            matched = AFFIX_LINE.match(text)
+            if matched:
+                percent = bool(matched.group("pct"))
+                value = float(matched.group("num")) / (100 if percent else 1)
+                text = matched.group("name")
+                props = data.name_index.get(text, [])
+                prop = next(
+                    (p for p in props if data.affix_names[p].percent == percent), None
+                )
+                if prop is not None:
+                    rows.append(
+                        AffixHit(line=line, name=text, prop=prop, value=value,
+                                 percent=percent, pending=pending)
+                    )
+                continue
+        if not (2 <= len(text) <= 8):
+            continue
+        props = data.name_index.get(text)
+        if not props:
+            continue
+        if partner is None and len(props) > 1:
+            # 「攻击力」「生命值」「防御力」各有百分比与固定值两版，只有名字时
+            # 无法判断是哪一版（数值本身才是判据）。宁可少一条，也不编。
+            warnings.append(f"{text} 只读到名字、没读到数值，同名有百分比与固定值两版，无法判断")
+            continue
+        prop = next(
+            (p for p in props if data.affix_names[p].percent == percent), None
+        )
+        if prop is None:
+            warnings.append(f"{text} 的百分比/固定值判断与数据表不一致")
+            continue
+        if partner is not None:
+            used.add(id(partner))
+        value = None
+        if partner is not None:
+            raw = normalize(partner.text).lstrip("+")
+            value = float(raw.rstrip("%")) / (100 if percent else 1)
+        rows.append(
+            AffixHit(
+                line=OcrLine(
+                    text=(f"{text} {normalize(partner.text)}" if partner else text),
+                    x=line.x,
+                    y=line.y,
+                    w=line.w,
+                    h=line.h,
+                    score=line.score,
+                ),
+                name=text,
+                prop=prop,
+                value=value,
+                percent=percent,
+                pending=pending,
+            )
+        )
+    return rows, warnings
 
 
 def affix_hits(lines: list[OcrLine], data: GameData) -> list[AffixHit]:
     """抽出所有「中文名 + 数值」且能反查到词条键的行。"""
     hits: list[AffixHit] = []
     for line in lines:
-        text = normalize(line.text)
+        text = clean(line.text)
         if any(mark in text for mark in LOCKED_MARK):
             continue  # 「防御力（+3可激活）」是未生效词条，不是真实数值
         m = AFFIX_LINE.match(text)
@@ -310,11 +438,69 @@ def infer_panel_box(hits: list[AffixHit], margin: float = 0.06) -> tuple[float, 
     return max(0.0, x0), min(1.0, x1)
 
 
+def _extend_box_for_values(
+    box: tuple[float, float], lines: list[OcrLine], rows: list[AffixHit]
+) -> tuple[float, float]:
+    """把框向右扩到「数值列」，否则右边那一列数字会被 _in_box 切掉。
+
+    infer_panel_box 是按词条行（名字+数值已合并的那种）的横向范围推的。一旦
+    某几行的名字与数值没能合并（间隙超过阈值），框就只覆盖到名字列——后面的
+    「数值没读到/未激活」补偿逻辑于是连数字都看不见了。这里把与词条行同一水平线
+    的纯数字碎片一并纳入。
+    """
+    x0, x1 = box
+    right = x1
+    for line in lines:
+        if not _NUM_ONLY.match(normalize(line.text)):
+            continue
+        if not (x1 + 0.02 < line.x < x1 + 0.45):
+            continue
+        if any(
+            abs(line.cy - h.line.cy) <= max(line.h, h.line.h) * 0.7 for h in rows
+        ):
+            right = max(right, line.x + line.w)
+    return x0, min(1.0, max(x1, right + 0.01))
+
+
 def _in_box(lines: list[OcrLine], box: tuple[float, float] | None) -> list[OcrLine]:
     if box is None:
         return lines
     x0, x1 = box
     return [l for l in lines if x0 <= l.x <= x1]
+
+
+def _snap_sub(
+    hit: AffixHit, level: int | None, data: GameData
+) -> tuple[SnapResult | None, str]:
+    """副词条取值：读到数值就吸附，没读到就按基础值反推。
+
+    为什么敢反推：副词条数值 = base × c + step × k，+0 的遗器上 c 一定是 1
+    （只有初始那一次），k 只能是 0 或 1（初始 roll 也分低档/高档）。所以按
+    c=1、k=0 反推得到的是**下界**，真实值最多再高一个 step——显示时打 `~`
+    就是提醒这一点。+3 以上连 c 都可能大于 1，反推的偏差会更大，必须复核。
+    """
+    if hit.value is not None:
+        try:
+            snap = data.snap(hit.prop, hit.value)
+        except SnapError as exc:
+            return None, f"副词条吸附失败：{exc}"
+        return (replace(snap, pending=True) if hit.pending else snap), ""
+
+    spec = data.rolls.get(hit.prop)
+    if spec is None:
+        return None, f"缺少词条 {hit.prop} 的单次数值，无法按基础值反推"
+    base = spec.base
+    snap = SnapResult(
+        prop=hit.prop, raw=base, value=base, count=1, boost=0, error=0.0,
+        inferred=True, pending=hit.pending,
+    )
+    if level:
+        note = (f"{hit.name} 数值没读到，按 1 次最低档 {base:g} 估算；"
+                f"+{level} 说明它已被强化过，真实值只会更高，需复核")
+    else:
+        note = (f"{hit.name} 数值没读到，按 1 次最低档 {base:g} 反推"
+                f"（+0 时至少是这个值，可能高一个 step，卡片上打 ~ 标出）")
+    return snap, note
 
 
 def build_relic(
@@ -330,21 +516,31 @@ def build_relic(
     hits = affix_hits(lines, data)
     cluster = pick_cluster(cluster_by_x(hits))
     box = infer_panel_box(cluster)
+    if box is not None:
+        box = _extend_box_for_values(box, lines, cluster)
     scope = _in_box(lines, box)
 
     panel.slot = slot or find_slot(scope)
     panel.level = find_level(scope)
     panel.set_name = match_set_name(scope, data)
 
-    main_hit, sub_hits = split_main_sub(cluster)
+    # 「读到了名字但没读到数值」和「（+3 可激活）」的行都在这一步补回来：
+    # 前者按基础值反推，后者标 pending 保留。只在面板水平范围内找，
+    # 否则左侧格子里的文字会被当成本面板的词条。
+    rows, row_warnings = _collect_rows(scope, cluster, data) if box else (cluster, [])
+    panel.warnings.extend(row_warnings)
+
+    ordered = sorted(rows, key=lambda h: (h.line.cy, h.line.x))
+    valued = [h for h in ordered if h.value is not None]
 
     # 位置判据只是初值：真正的主词条用 (部位, 等级) 反校验从上往下选出来。
     # 位置判据在「主词条行 OCR 失败」或「某个副词条框被判得更靠上」时会指错行。
-    ordered = sorted(cluster, key=lambda h: (h.line.cy, h.line.x))
-    picked_hit, picked_value = choose_main(ordered, panel.slot, panel.level, data)
+    picked_hit, picked_value = choose_main(valued, panel.slot, panel.level, data)
     if picked_hit is not None:
         main_hit = picked_hit
         sub_hits = [h for h in ordered if h is not picked_hit]
+    else:
+        main_hit, sub_hits = split_main_sub(valued)
     main_value: float | None = picked_value
 
     for line in scope:
@@ -380,20 +576,23 @@ def build_relic(
 
     subs: list[SubStat] = []
     for hit in sub_hits:
-        try:
-            snap = data.snap(hit.prop, hit.value)
-        except SnapError as exc:
-            panel.warnings.append(f"副词条吸附失败：{exc}")
+        snap, note = _snap_sub(hit, panel.level, data)
+        if snap is None:
+            if note:
+                panel.warnings.append(note)
             continue
+        if note:
+            panel.warnings.append(note)
         panel.subs.append(snap)
-        subs.append(SubStat(key=snap.prop, value=snap.value))
-        if snap.low_confidence:
+        subs.append(SubStat(key=snap.prop, value=snap.value, pending=snap.pending))
+        if snap.low_confidence and not snap.inferred and not snap.pending:
             panel.warnings.append(
                 f"{hit.name} 读到 {hit.value:g}，吸附到 {snap.value:g} 但偏差偏大，建议复核"
             )
 
-    if len(subs) > 4:
-        panel.warnings.append(f"副词条识别到 {len(subs)} 条，超过 4 条，可能存在误识别")
+    active = sum(1 for s in subs if not s.pending)
+    if active > 4:
+        panel.warnings.append(f"副词条识别到 {active} 条，超过 4 条，可能存在误识别")
 
     set_id_value = set_id or (
         next((k for k, v in data.relic_sets.items() if v == panel.set_name), "")

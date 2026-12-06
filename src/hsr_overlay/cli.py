@@ -62,8 +62,12 @@ def fit_line(b) -> str:
 
     副词条按该角色的优势顺序排（暴伤 → 暴率 → 速度 …），遗器上有的写 +1、
     没有的写 +0。未满级的遗器给的是强化到 +15 的区间，满级就是确定值。
+    打了 * 的 +1 是面板上「（+3 可激活）」的第 4 条：到 +15 一定生效，现在还没有。
     """
-    marks = " ".join(f"{m.name}+{1 if m.hit else 0}" for m in b.marks)
+    marks = " ".join(
+        f"{m.name}+{1 if m.hit else 0}{'*' if m.hit and m.pending else ''}"
+        for m in b.marks
+    )
     main = b.main_name if b.main_ok else "--"
     score = (f"{b.total * 100:.1f}%" if b.settled
              else f"{b.proj_low * 100:.1f}~{b.proj_high * 100:.1f}%")
@@ -78,17 +82,23 @@ def print_result(panel, data: GameData, top: list, checks: str | None) -> None:
     main_txt = format_value(data, relic.main_key, relic.main_value)
     print(f"  主  {format_prop(data, relic.main_key):<8} {main_txt:>8}")
     for snap in panel.subs:
-        mark = ""
-        if snap.low_confidence:
-            mark = f"  ← 读数 {format_value(data, snap.prop, snap.raw)}，偏差偏大待复核"
+        tags = []
+        if snap.pending:
+            tags.append("+3 可激活，未计入当前分")
+        if snap.inferred:
+            tags.append("数值没读到，按最低档反推")
+        elif snap.low_confidence:
+            tags.append(f"读数 {format_value(data, snap.prop, snap.raw)}，偏差偏大待复核")
+        mark = f"  ← {'；'.join(tags)}" if tags else ""
+        value = format_value(data, snap.prop, snap.value)
         print(
             f"  副  {format_prop(data, snap.prop):<8} "
-            f"{format_value(data, snap.prop, snap.value):>8}   "
+            f"{('~' if snap.inferred else '') + value:>8}   "
             f"(c={snap.count} k={snap.boost}){mark}"
         )
     print(f"  校验 {checks or '副词条命中次数与等级一致 ✓'}")
     if panel.locked:
-        print(f"  未激活 {panel.locked[0]}（+3 后生效，未计入评分）")
+        print(f"  未激活 {panel.locked[0]}（+3 后生效）")
     for w in panel.warnings:
         print(f"  ! {w}")
 
