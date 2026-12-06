@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -59,10 +60,18 @@ def format_prop(data: GameData, prop: str) -> str:
 
 
 def format_value(data: GameData, prop: str, value: float) -> str:
+    """按**游戏 UI 的显示规则**格式化，不是按数学四舍五入。
+
+    游戏对词条数值一律截断而非四舍五入：3.456% 显示 3.4%，3.888% 显示 3.8%。
+    用 .1f 会得到 3.5% / 3.9%，跟屏幕上看到的不一致，会让人以为识别错了。
+    flat 类同理：56.448 显示 56；只有速度这种小数值保留一位小数。
+    """
     info = data.affix_names.get(prop)
     if info and info.percent:
-        return f"{value * 100:.1f}%"
-    return f"{value:.1f}".rstrip("0").rstrip(".")
+        return f"{math.floor(value * 1000) / 10:.1f}%"
+    if value >= 10:
+        return str(math.floor(value))
+    return f"{math.floor(value * 10) / 10:.1f}"
 
 
 def print_result(panel, data: GameData, top: list, checks: str | None) -> None:
@@ -83,6 +92,8 @@ def print_result(panel, data: GameData, top: list, checks: str | None) -> None:
             f"(c={snap.count} k={snap.boost}){mark}"
         )
     print(f"  校验 {checks or '副词条命中次数与等级一致 ✓'}")
+    if panel.locked:
+        print(f"  未激活 {panel.locked[0]}（+3 后生效，未计入评分）")
     for w in panel.warnings:
         print(f"  ! {w}")
 
@@ -212,10 +223,12 @@ def cmd_parse(args: argparse.Namespace) -> int:
 
 
 def cmd_read(args: argparse.Namespace) -> int:
+    from .locate import load_layout  # noqa: PLC0415
     from .recognize import read_file  # noqa: PLC0415
 
     data = load_game_data(DATA_DIR)
-    panel = read_file(args.image, data, slot=args.slot)
+    layout = None if args.full_frame else load_layout(DATA_DIR)
+    panel = read_file(args.image, data, slot=args.slot, layout=layout)
     if panel.relic is None:
         print("识别失败：")
         for w in panel.warnings:
@@ -231,19 +244,32 @@ def cmd_read(args: argparse.Namespace) -> int:
 
 
 def cmd_live(args: argparse.Namespace) -> int:
-    from .capture import find_game_window, grab  # noqa: PLC0415
+    from .capture import bring_to_front, find_game_window, grab, is_foreground  # noqa: PLC0415
     from .locate import load_layout  # noqa: PLC0415
     from .recognize import read_panel  # noqa: PLC0415
 
     data = load_game_data(DATA_DIR)
     win = find_game_window()
     print(f"窗口: {win.title}  {win.width}x{win.height} @ ({win.left},{win.top})")
+    if not is_foreground(win):
+        if bring_to_front(win):
+            print("已切到前台")
+        else:
+            print(
+                "游戏不在前台，截到的是压在上面的窗口。\n"
+                "  外部截图只能抓屏幕上真实显示的内容，请把游戏切到前台后重试。"
+            )
+            return 1
     frame = grab(win.to_rect())
     panel = read_panel(frame, data, layout=load_layout(DATA_DIR), slot=args.slot)
     if panel.relic is None:
         print("识别失败：")
         for w in panel.warnings:
             print(f"  ! {w}")
+        if panel.raw:
+            print(f"\nOCR 原文（{len(panel.raw)} 行，取前 12）：")
+            for ln in panel.raw[:12]:
+                print(f"  {ln.x:.3f},{ln.y:.3f}  {ln.text}")
         return 1
     chars = load_chars(DATA_DIR)
     top = rank_relic(panel.relic, chars.values(), data, top_n=args.top)
@@ -253,22 +279,18 @@ def cmd_live(args: argparse.Namespace) -> int:
 
 def cmd_capture(args: argparse.Namespace) -> int:
     from .capture import find_game_window, grab  # noqa: PLC0415
-    from .locate import annotate_grid  # noqa: PLC0415
+    from .locate import annotate_grid, save_image  # noqa: PLC0415
 
     win = find_game_window()
     frame = grab(win.to_rect())
-    if args.grid:
-        frame = annotate_grid(frame)
-    CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
     out = Path(args.out) if args.out else CAPTURE_DIR / "frame.png"
-    try:
-        import cv2  # noqa: PLC0415
-    except ImportError as exc:
-        print(f"保存图片需要 opencv-python：{exc}")
-        return 1
-    cv2.imwrite(str(out), frame)
-    print(f"已保存 {out}  ({frame.shape[1]}x{frame.shape[0]})")
+    saved = save_image(frame, out)
+    print(f"窗口: {win.title}  {win.width}x{win.height} @ ({win.left},{win.top})")
+    print(f"已保存 {saved}  ({frame.shape[1]}x{frame.shape[0]})")
     if args.grid:
+        grid_out = saved.with_name(saved.stem + "_grid" + saved.suffix)
+        save_image(annotate_grid(frame), grid_out)
+        print(f"网格版 {grid_out}")
         print("网格间距 100px，每 200px 加粗；据此量出面板四边占比写入 data/layout.json")
     return 0
 
@@ -329,6 +351,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("image", type=Path)
     p.add_argument("--slot", default=None, choices=list("123456"))
     p.add_argument("--top", type=int, default=5)
+    p.add_argument("--full-frame", action="store_true",
+                   help="忽略 layout.json 的裁剪，对整帧 OCR（版面变了时用来排查）")
     p.set_defaults(func=cmd_read)
 
     p = sub.add_parser("live", help="截当前游戏窗口识别并出分")

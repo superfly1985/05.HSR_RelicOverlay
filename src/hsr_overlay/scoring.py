@@ -31,20 +31,33 @@ class ScoreError(RuntimeError):
 
 
 def validate_hits(relic: Relic, data: GameData) -> str | None:
-    """一致性校验：副词条命中次数之和应等于「词条数 + 强化次数」。
+    """一致性校验：副词条命中次数之和应落在合理区间。
 
-    5 星遗器 +15 有 4 条副词条、9 次命中。这个约束能抓出单个数值被 OCR
-    读错的情况——单条看是合法值，但总和不对。返回 None 表示通过。
+    强化机制决定了总次数：初始就有的每条副词条各 roll 过 1 次；每 3 级强化一次。
+    若遗器初始是 3 条副词条，+3 那次用于**新增**第 4 条（也是一次 roll），
+    之后 4 次才是强化——所以 +15 的总次数是 3+1+4=8，而不是 9。
+    初始 4 条的则是 4+5=9。
+
+    面板上无法区分初始条数，因此给区间而不是等式：下界按「+3 用于新增」算，
+    上界按「+3 也是强化」算。这个区间仍然足够抓错——单条数值被 OCR 读错一位，
+    总次数通常直接偏离区间。
     """
-    expected = len(relic.substats) + min(relic.level, 15) // 3
+    leveled = min(relic.level, 15)
+    rolls_from_level = leveled // 3
+    lo = len(relic.substats) + max(0, rolls_from_level - 1)
+    hi = len(relic.substats) + rolls_from_level
     total = 0
     for sub in relic.substats:
         try:
             total += data.snap(sub.key, sub.value).count
         except Exception:  # noqa: BLE001 吸附失败在打分时会报，这里只查总数
             return None
-    if total != expected:
-        return f"副词条命中次数合计 {total}，按 {len(relic.substats)} 条 + 等级 {relic.level} 应为 {expected}"
+    if not lo <= total <= hi:
+        expect = f"{lo}" if lo == hi else f"{lo}~{hi}"
+        return (
+            f"副词条命中次数合计 {total}，按 {len(relic.substats)} 条 + 等级 "
+            f"{relic.level} 应为 {expect} —— 可能有数值读错"
+        )
     return None
 
 

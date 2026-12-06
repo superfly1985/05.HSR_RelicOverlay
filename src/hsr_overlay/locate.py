@@ -80,6 +80,26 @@ def crop(frame, box: tuple[int, int, int, int] | None):
     return frame[y0:y1, x0:x1]
 
 
+def save_image(frame, path: str | Path) -> Path:
+    """保存 ndarray 到图片文件。
+
+    不用 cv2.imwrite：它在 Windows 下走 ANSI 路径，遇到中文目录或 UNC
+    路径（\\\\server\\share\\...）会**静默返回 False 而不抛异常**，截图看起来
+    "已保存"实际什么都没写。改用 imencode 在内存编码，再用 Python 的
+    open 落盘，路径一律按 Unicode 处理。
+    """
+    import cv2  # noqa: PLC0415
+
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    suffix = out.suffix.lower() or ".png"
+    ok, buf = cv2.imencode(suffix, frame)
+    if not ok:
+        raise RuntimeError(f"图片编码失败（格式 {suffix}）")
+    out.write_bytes(buf.tobytes())
+    return out
+
+
 def annotate_grid(frame, step: int = 100, color: tuple[int, int, int] = (0, 0, 255)):
     """在帧上叠坐标网格，用于人工量取面板位置。纯 numpy，无需 cv2。"""
     out = frame.copy()

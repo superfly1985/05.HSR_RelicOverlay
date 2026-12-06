@@ -193,14 +193,28 @@ def test_validate_hits_passes_for_consistent_relic():
     assert validate_hits(relic, DATA) is None
 
 
-def test_validate_hits_flags_missing_roll():
+def test_validate_hits_accepts_eight_for_three_initial_subs():
+    """初始 3 条的 5 星遗器 +15：总命中是 8（+3 那次用于新增第 4 条，不是强化）。"""
     relic = make_relic(
         [
             (CR, CR_C2K2),  # c=2
             (CD, CD_C3),  # c=3
             (CR, CR_C2K2 - 0.00324 * 2),  # c=2
-            (CD, 0.05184),  # c=1 → 合计 8，应为 9
+            (CD, 0.05184),  # c=1 → 合计 8
+        ]
+    )
+    assert validate_hits(relic, DATA) is None
+
+
+def test_validate_hits_flags_out_of_range_total():
+    """4 条副词条 +15 却只有 4 次命中，明显不符合强化规律。"""
+    relic = make_relic(
+        [
+            (CR, CR_C1),  # c=1
+            (CD, CD_C2),  # c=2
+            (CR, CR_C1),  # c=1
+            (CD, CD_C2),  # c=2 → 合计 6，低于下界 8
         ]
     )
     msg = validate_hits(relic, DATA)
-    assert msg is not None and "8" in msg and "9" in msg
+    assert msg is not None and "6" in msg and "8" in msg

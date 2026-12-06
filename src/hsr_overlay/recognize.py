@@ -113,7 +113,12 @@ def read_panel(
     return build_relic(lines, data, slot=slot)
 
 
-def read_file(path: str | Path, data: GameData, slot: str | None = None) -> ParsedPanel:
+def read_file(
+    path: str | Path,
+    data: GameData,
+    slot: str | None = None,
+    layout: Layout | None = None,
+) -> ParsedPanel:
     """从截图文件识别，便于离线调试与回归测试。"""
     try:
         import cv2  # noqa: PLC0415
@@ -124,7 +129,7 @@ def read_file(path: str | Path, data: GameData, slot: str | None = None) -> Pars
     image = cv2.imdecode(buf, cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError(f"无法读取图片：{path}")
-    return read_panel(image, data, slot=slot)
+    return read_panel(image, data, layout=layout, slot=slot)
 
 
 def score_lines(panel: ParsedPanel) -> Relic | None:

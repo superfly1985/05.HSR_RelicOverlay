@@ -111,3 +111,40 @@ def grab(rect: dict[str, int]):
 def grab_window(win: WindowInfo | None = None, hints: tuple[str, ...] = GAME_TITLE_HINTS):
     win = win or find_game_window(hints)
     return grab(win.to_rect())
+
+
+def is_foreground(win: WindowInfo) -> bool:
+    return _user32.GetForegroundWindow() == win.hwnd
+
+
+def bring_to_front(win: WindowInfo, wait: float = 3.0) -> bool:
+    """把游戏窗口切到前台。
+
+    必须切前台才能截图：mss / GDI 抓的是**合成后的桌面**，被遮挡的窗口截出来的
+    是压在上面的那个窗口。D3D 独占渲染也无法用 PrintWindow 后台取帧（实测返回 0、
+    全黑）。正常使用时游戏本来就在前台，这个函数主要用于校准与自测。
+
+    Windows 有前台锁定：只有当前前台进程才能调用 SetForegroundWindow。常规规避是
+    把自己线程输入挂到前台线程上（AttachThreadInput），临时获得设置前台的权限。
+    """
+    import time  # noqa: PLC0415
+
+    hwnd = wintypes.HWND(win.hwnd)
+    _user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    if _user32.GetForegroundWindow() != win.hwnd:
+        fg = _user32.GetForegroundWindow()
+        fg_thread = _user32.GetWindowThreadProcessId(wintypes.HWND(fg), None)
+        me = ctypes.WinDLL("kernel32").GetCurrentThreadId()
+        attached = bool(_user32.AttachThreadInput(fg_thread, me, True))
+        try:
+            _user32.SetForegroundWindow(hwnd)
+            _user32.BringWindowToTop(hwnd)
+        finally:
+            if attached:
+                _user32.AttachThreadInput(fg_thread, me, False)
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        if _user32.GetForegroundWindow() == win.hwnd:
+            return True
+        time.sleep(0.05)
+    return False

@@ -32,8 +32,11 @@ AFFIX_LINE = re.compile(
     r"^(?P<name>[\u4e00-\u9fa5]{2,8})\s*[+＋]?\s*"
     r"(?P<num>\d+(?:\.\d+)?)\s*(?P<pct>[%％]?)$"
 )
+# 遗器界面里「未激活词条」写成「防御力（+3可激活）」，不是真实数值，必须排除
+LOCKED_MARK = ("可激活", "未激活", "锁定")
 LEVEL_PATTERNS = [
-    re.compile(r"\+\s*(\d{1,2})\b"),
+    re.compile(r"[+＋]\s*(\d{1,2})\b"),
+    re.compile(r"(\d{1,2})\s*[+＋]\s*$"),  # 详情面板写成「0+」而不是「+0」
     re.compile(r"等级[^\d]{0,6}(\d{1,2})"),
     re.compile(r"(\d{1,2})\s*/\s*15"),
 ]
@@ -69,6 +72,7 @@ class ParsedPanel:
     level: int | None = None
     main: SnapResult | None = None
     subs: list[SnapResult] = field(default_factory=list)
+    locked: list[str] = field(default_factory=list)  # 面板上「+3 可激活」的未生效词条
     warnings: list[str] = field(default_factory=list)
     raw: list[OcrLine] = field(default_factory=list)
 
@@ -86,14 +90,36 @@ def normalize(text: str) -> str:
     return text.translate(_NORMALIZE).replace(" ", "").replace("\u3000", "").strip()
 
 
+_NAME_ONLY = re.compile(r"^[\u4e00-\u9fa5]{2,8}$")
+_NUM_ONLY = re.compile(r"^[+＋]?\s*\d+(?:\.\d+)?\s*[%％]?$")
+
+
+def _is_affix_pair(left: OcrLine, right: OcrLine) -> bool:
+    """判断两块碎片是不是「词条名 + 数值」，必须拼成一行。
+
+    真实 UI 里词条名左对齐、数值右对齐，中间隔着整个面板宽度（归一化约 0.17），
+    远超普通碎片合并的间隙阈值。但它们语义上是同一行：左边纯中文名、右边纯数值，
+    拼起来正好是一条完整的词条行。所以用「拼完能不能被词条正则匹配」来决定合并，
+    而不是只看像素间隙——否则要么漏合并主词条，要么把左右两个面板的文本拼在一起。
+    """
+    head = normalize(left.text)
+    tail = normalize(right.text)
+    if not _NAME_ONLY.match(head) or not _NUM_ONLY.match(tail):
+        return False
+    return AFFIX_LINE.match(head + tail) is not None
+
+
 def merge_fragments(
-    lines: list[OcrLine], y_tol: float = 0.6, x_gap: float = 0.09
+    lines: list[OcrLine], y_tol: float = 0.6, x_gap: float = 0.09, x_pair: float = 0.32
 ) -> list[OcrLine]:
     """把同一行被 OCR 切碎的文本块合并。
 
     OCR 常把「暴击率 32.4%」切成「暴击率」和「 32.4%」两个框——因为中间有留白。
     不合并的话词条行匹配不上，主词条会被错认成下面那条副词条。
-    规则：垂直中心接近（同一行）+ 水平间隙小于阈值 → 拼接。
+
+    两种合并条件：
+    1. 普通碎片：水平间隙 ≤ x_gap（同一个词的断裂）
+    2. 词条名 + 数值：间隙 ≤ x_pair 且语义上正好是一条词条行（UI 左右对齐）
     """
     ordered = sorted(lines, key=lambda l: (l.cy, l.x))
     groups: list[list[OcrLine]] = []
@@ -116,7 +142,7 @@ def merge_fragments(
         cur = group[0]
         for nxt in group[1:]:
             gap = nxt.x - (cur.x + cur.w)
-            if gap <= x_gap:
+            if gap <= x_gap or (gap <= x_pair and _is_affix_pair(cur, nxt)):
                 text = f"{cur.text.rstrip()} {nxt.text.strip()}".strip()
                 right = max(cur.x + cur.w, nxt.x + nxt.w)
                 cur = OcrLine(
@@ -182,7 +208,10 @@ def affix_hits(lines: list[OcrLine], data: GameData) -> list[AffixHit]:
     """抽出所有「中文名 + 数值」且能反查到词条键的行。"""
     hits: list[AffixHit] = []
     for line in lines:
-        m = AFFIX_LINE.match(normalize(line.text))
+        text = normalize(line.text)
+        if any(mark in text for mark in LOCKED_MARK):
+            continue  # 「防御力（+3可激活）」是未生效词条，不是真实数值
+        m = AFFIX_LINE.match(text)
         if not m:
             continue
         percent = bool(m.group("pct"))
@@ -222,14 +251,41 @@ def pick_cluster(clusters: list[list[AffixHit]]) -> list[AffixHit]:
 
 
 def split_main_sub(hits: list[AffixHit]) -> tuple[AffixHit | None, list[AffixHit]]:
-    """区分主词条与副词条：字号最大的那行是主词条，其余按屏上顺序排列。"""
+    """区分主词条与副词条。
+
+    判据是**位置**不是字号：真实 UI 里主词条字号只比副词条大 0.004（归一化后），
+    和 OCR 框高的噪声同量级，靠字号判会翻车。而主词条永远在副词条之上，
+    所以取最靠上的那一行为主词条，其余按屏上顺序排列。
+    """
     if not hits:
         return None, []
     if len(hits) == 1:
         return hits[0], []
-    tallest = max(hits, key=lambda h: (h.line.h, -h.line.y))
-    rest = sorted((h for h in hits if h is not tallest), key=lambda h: h.line.y)
-    return tallest, rest
+    ordered = sorted(hits, key=lambda h: (h.line.cy, h.line.x))
+    return ordered[0], ordered[1:]
+
+
+def infer_panel_box(hits: list[AffixHit], margin: float = 0.06) -> tuple[float, float] | None:
+    """由词条行的横向范围推断详情面板的 x 区间，用于限定其余字段的搜索范围。
+
+    为什么必须限定：背包左侧的遗器格子每个都写着「+0」，而详情面板的等级也写成
+    「+0」。不限定的话 find_level 会先撞上格子里那堆 +0，详情是 +15 也会读成 +0，
+    主词条随即校验失败。词条行只出现在详情面板里，天然是面板的水平锚点。
+    """
+    if not hits:
+        return None
+    x0 = min(h.line.x for h in hits) - margin
+    x1 = max(h.line.x + h.line.w for h in hits) + margin
+    if x1 - x0 < 0.05:
+        return None
+    return max(0.0, x0), min(1.0, x1)
+
+
+def _in_box(lines: list[OcrLine], box: tuple[float, float] | None) -> list[OcrLine]:
+    if box is None:
+        return lines
+    x0, x1 = box
+    return [l for l in lines if x0 <= l.x <= x1]
 
 
 def build_relic(
@@ -241,12 +297,22 @@ def build_relic(
     """从 OCR 文本行组装遗器对象。slot 可由调用方指定（界面已知部位时更可靠）。"""
     lines = merge_fragments(list(lines))
     panel = ParsedPanel(raw=list(lines))
-    panel.slot = slot or find_slot(lines)
-    panel.level = find_level(lines)
-    panel.set_name = match_set_name(lines, data)
 
     hits = affix_hits(lines, data)
-    main_hit, sub_hits = split_main_sub(pick_cluster(cluster_by_x(hits)))
+    cluster = pick_cluster(cluster_by_x(hits))
+    box = infer_panel_box(cluster)
+    scope = _in_box(lines, box)
+
+    panel.slot = slot or find_slot(scope)
+    panel.level = find_level(scope)
+    panel.set_name = match_set_name(scope, data)
+
+    main_hit, sub_hits = split_main_sub(cluster)
+
+    for line in scope:
+        text = normalize(line.text)
+        if any(mark in text for mark in LOCKED_MARK):
+            panel.locked.append(text)
 
     if panel.slot is None:
         panel.warnings.append("未识别到部位（头部/手部/躯干/脚部/位面球/连结绳）")

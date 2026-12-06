@@ -12,8 +12,10 @@ dist-electron/
 release/
 
 # 本地数据（遗器库、OCR 截图、调试帧）
+# layout.json 是实机量出的版面校准值，属于配置文件，必须入库
 data/*
 !data/README.md
+!data/layout.json
 captures/
 debug/
 *.local.json
