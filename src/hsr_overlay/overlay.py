@@ -7,8 +7,9 @@
 
 一个必须处理的问题：
     浮层上的内容会被自己的截图抓进去——而浮层上写的正是「暴击率 32.4%」这种
-    词条行，OCR 会把它当真的读进来。解法是 SetWindowDisplayAffinity(
-    WDA_EXCLUDEFROMCAPTURE)：让这个窗口对屏幕捕获 API 不可见。已实测生效。
+    词条行，OCR 会把它当真的读进来。半透明圆角窗口是「分层窗口」，而
+    SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) 对分层窗口直接返回 FALSE。
+    所以兜底方案是：截图后按自身矩形把卡片那块涂黑，再送 OCR。
 
 UI 全部自绘而不是拼 QSS 控件：卡片小、元素少，自绘能精确控制排版和层级，
 也避免透明窗口下子控件的重绘问题。
@@ -21,7 +22,8 @@ import threading
 from ctypes import wintypes
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRect, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import (QAbstractNativeEventFilter, QObject, QPoint, QRect,
+                            Qt, QThread, QTimer, Signal)
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -30,6 +32,7 @@ from .format import format_prop, format_value, slot_name
 from .game_data import GameData
 from .locate import DEFAULT_CARD_ANCHOR
 from .monitor import Monitor, RelicReport
+from .theme import stat_color
 
 # ---------------------------------------------------------------- Win32
 
@@ -127,6 +130,13 @@ def _tier_color(ratio: float) -> QColor:
     return SLATE
 
 
+def _stat_color(data: GameData | None, prop: str) -> QColor:
+    """词条颜色。数据还没加载时退回金色，不至于画成黑色看不见。"""
+    if data is None:
+        return GOLD
+    return QColor(stat_color(data, prop))
+
+
 # ---------------------------------------------------------------- 卡片
 
 
@@ -142,6 +152,8 @@ class ReportCard(QWidget):
         self.report: RelicReport | None = None
         self.data: GameData | None = None
         self.status = "打开遗器详情，自动显示评分"
+        # 画面刚变、新结果还没读出来：此刻 report 里那件已经不是当前选中的了。
+        self.pending = False
         self.setFixedWidth(CARD_W)
         self.setFixedHeight(84)
 
@@ -150,6 +162,7 @@ class ReportCard(QWidget):
 
     def show_report(self, report: RelicReport) -> None:
         self.report = report
+        self.pending = False
         self.status = ""
         self.setFixedHeight(self._measure())
         self.size_changed.emit(self.height())
@@ -161,6 +174,24 @@ class ReportCard(QWidget):
         if was_idle:
             self.setFixedHeight(84)
             self.size_changed.emit(self.height())
+        self.update()
+
+    def set_pending(self, on: bool) -> None:
+        """把卡片标成「识别中」。不改变几何——翻页时高度来回跳比变灰还难读。"""
+        if self.pending == on:
+            return
+        self.pending = on
+        self.update()
+
+    def show_absent(self, text: str) -> None:
+        """面板不在了：清掉旧数据，别让上一件的分数留在屏幕上。"""
+        if self.report is None and self.status == text:
+            return
+        self.report = None
+        self.pending = False
+        self.status = text
+        self.setFixedHeight(84)
+        self.size_changed.emit(self.height())
         self.update()
 
     def _plan(self) -> dict:
@@ -230,6 +261,11 @@ class ReportCard(QWidget):
         plan = self._plan()
         inner = CARD_W - PAD * 2
 
+        # 识别中：整张压暗，但保留几何。用户一眼能看出「这组数字不作数」，
+        # 又不会因为卡片忽高忽低而挡住上面的词条。
+        if self.pending:
+            p.setOpacity(0.35)
+
         # 抬头两行：部位等级，套装名
         p.setFont(QFont("Microsoft YaHei UI", 11, QFont.Weight.DemiBold))
         p.setPen(TEXT)
@@ -248,7 +284,7 @@ class ReportCard(QWidget):
         p.setPen(DIM)
         p.drawText(QRect(PAD, y, 22, 24), Qt.AlignLeft | Qt.AlignVCenter, "主")
         p.setFont(QFont("Microsoft YaHei UI", 11, QFont.Weight.DemiBold))
-        p.setPen(GOLD)
+        p.setPen(_stat_color(data, relic.main_key))
         p.drawText(QRect(PAD + 24, y, inner - 24, 24), Qt.AlignLeft | Qt.AlignVCenter,
                    f"{format_prop(data, relic.main_key)} "
                    f"{format_value(data, relic.main_key, relic.main_value)}")
@@ -265,7 +301,9 @@ class ReportCard(QWidget):
             else:
                 col, row = 0, i
             x = PAD + col * (colw + gap)
-            p.setPen(FAINT)
+            # 词条名按大类上色，数值保持亮白：颜色编码挂在「是什么属性」上，
+            # 数值本身只需要读得清。
+            p.setPen(_stat_color(data, snap.prop))
             p.drawText(QRect(x, y + row * SUB_ROW_H, colw - 10, 20),
                        Qt.AlignLeft | Qt.AlignVCenter, format_prop(data, snap.prop))
             p.setPen(CYAN if snap.low_confidence else TEXT)
@@ -314,7 +352,9 @@ class ReportCard(QWidget):
 
             # 主属性：只显示适配的（不适配就留空，列位仍然对齐）
             if b.main_ok:
-                p.setPen(GOLD)
+                # 颜色取的是遗器主词条本身的颜色，所以「主 红/绿/蓝」本身就带了
+                # 属性信息，不用再读那两个字。
+                p.setPen(_stat_color(data, relic.main_key))
                 p.drawText(QRect(COL_MAIN, y, W_MAIN - 4, 20),
                            Qt.AlignLeft | Qt.AlignVCenter, b.main_name)
 
@@ -323,7 +363,7 @@ class ReportCard(QWidget):
             n = max(1, len(b.marks))
             cell = W_MARK / n
             for j, mark in enumerate(b.marks):
-                p.setPen(CYAN if mark.hit else FAINT)
+                p.setPen(_stat_color(data, mark.key) if mark.hit else FAINT)
                 p.drawText(QRect(int(COL_MARK + j * cell), y, int(cell) - 4, 20),
                            Qt.AlignLeft | Qt.AlignVCenter,
                            f"{mark.name}+{1 if mark.hit else 0}")
@@ -343,6 +383,13 @@ class ReportCard(QWidget):
                              inner, 16),
                        Qt.AlignLeft | Qt.AlignVCenter, "数值可能读错，谨慎参考")
 
+        if self.pending:
+            p.setOpacity(1.0)  # 徽标不跟着压暗，否则看不出在干什么
+            p.setFont(QFont("Microsoft YaHei UI", 8, QFont.Weight.DemiBold))
+            p.setPen(CYAN)
+            p.drawText(QRect(PAD, plan["title"], inner, TITLE_H),
+                       Qt.AlignRight | Qt.AlignVCenter, "识别中…")
+
 
 # ---------------------------------------------------------------- 后台识别
 
@@ -352,19 +399,33 @@ class MonitorWorker(QThread):
 
     report = Signal(object)
     status = Signal(str)
+    pending = Signal()   # 画面变了、结果还没出来 → 卡片要立刻标成「识别中」
+    absent = Signal(str)  # 连续读不出来 → 面板不在了，清掉旧数据
 
     def __init__(self, monitor: Monitor, interval: float = 0.3,
-                 verbose: bool = False) -> None:
+                 slow_interval: float = 0.6, verbose: bool = False) -> None:
         super().__init__()
         self.monitor = monitor
         self.interval = interval
+        # 面板不在（或画面在乱动）时降频：这时每轮 OCR 都是白跑。
+        self.slow_interval = slow_interval
         self.verbose = verbose
         self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._force = threading.Event()
+        self._paused = threading.Event()
 
     def run(self) -> None:  # noqa: D102
+        self.monitor.on_pending = self.pending.emit
         while not self._stop.is_set():
+            if self._paused.is_set():
+                self._wake.wait(0.3)
+                self._wake.clear()
+                continue
+            force = self._force.is_set()
+            self._force.clear()
             try:
-                got = self.monitor.poll()
+                got = self.monitor.poll(force=force)
             except Exception as exc:  # noqa: BLE001 单帧失败不该终止整个监听
                 self.status.emit(f"识别异常：{exc}")
                 got = None
@@ -376,16 +437,117 @@ class MonitorWorker(QThread):
                           f"top1={got.top[0].name} {got.top[0].total * 100:.1f}%",
                           flush=True)
                 self.report.emit(got)
+            elif self.monitor.present is False:
+                if self.verbose:
+                    print(f"  [面板不在] {self.monitor.last_note or '未检测到遗器面板'}",
+                          flush=True)
+                self.absent.emit(self.monitor.last_note or "未检测到遗器面板")
+                self.monitor.last_note = ""
             elif self.monitor.last_note:
                 if self.verbose:
                     print(f"  [未读全] {self.monitor.last_note}", flush=True)
                 self.status.emit(self.monitor.last_note)
                 self.monitor.last_note = ""
-            self._stop.wait(self.interval)
+            wait = self.interval if self.monitor.present is not False else self.slow_interval
+            self._wake.wait(wait)
+            self._wake.clear()
+
+    def force_read(self) -> None:
+        """F8：跳过帧差判断，立刻读一次（去抖与复核照旧）。"""
+        self._force.set()
+        self._wake.set()
+        if self.verbose:
+            print("  [F8] 手动重读", flush=True)
+
+    def pause(self) -> None:
+        self._paused.set()
+        self._wake.set()
+
+    def resume(self) -> None:
+        self._paused.clear()
+        self._wake.set()
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
         self.wait(4000)
+
+
+# ---------------------------------------------------------------- 热键
+
+WM_HOTKEY = 0x0312
+MOD_NOREPEAT = 0x4000
+
+
+class _HotKeyFilter(QAbstractNativeEventFilter):
+    """WM_HOTKEY 由 Windows 投递到窗口消息队列，这里把它翻译成信号。"""
+
+    def __init__(self, sink) -> None:
+        super().__init__()
+        self._sink = sink
+
+    def nativeEventFilter(self, _event_type, message):  # noqa: N802 Qt 命名
+        try:
+            msg = wintypes.MSG.from_address(int(message))
+        except (TypeError, ValueError):  # 不是 Win32 消息，交回 Qt
+            return False, 0
+        if msg.message == WM_HOTKEY:
+            self._sink(int(msg.wParam))
+            return True, 0
+        return False, 0
+
+
+class HotKeys(QObject):
+    """F8 强制重读 / F9 显示隐藏。
+
+    用 RegisterHotKey 而不是 GetAsyncKeyState 轮询：后者读的是**调用线程**的
+    键盘状态，而浮层窗口从不抢焦点（WA_ShowWithoutActivating + 鼠标穿透），
+    实测永远读不到按键——写出来好看、实际按了没反应。
+
+    RegisterHotKey 是系统级注册，游戏在前台也一样收得到，而且不用每 30ms 醒一次。
+    代价是 F8/F9 被别的程序占了就会注册失败，失败时如实报出来。
+    """
+
+    force = Signal()
+    toggle = Signal()
+
+    VK = {"force": 0x77, "toggle": 0x78}  # F8 / F9
+    IDS = {1: "force", 2: "toggle"}
+
+    def __init__(self, hwnd: int, parent=None):
+        super().__init__(parent)
+        self.hwnd = hwnd
+        self.registered: set[int] = set()
+        self._filter = _HotKeyFilter(self.handle)
+        app = QApplication.instance()
+        if app is not None:
+            app.installNativeEventFilter(self._filter)
+        for ident, name in self.IDS.items():
+            if _user32.RegisterHotKey(wintypes.HWND(hwnd), ident,
+                                      MOD_NOREPEAT, self.VK[name]):
+                self.registered.add(ident)
+        self._failed = [name for ident, name in self.IDS.items()
+                        if ident not in self.registered]
+
+    @property
+    def failed(self) -> list[str]:
+        """注册失败的键。被测/被占时如实告知，别让用户以为按了没反应是 bug。"""
+        return list(self._failed)
+
+    def handle(self, ident: int) -> None:
+        name = self.IDS.get(ident)
+        if name == "force":
+            self.force.emit()
+        elif name == "toggle":
+            self.toggle.emit()
+
+    def stop(self) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            app.removeNativeEventFilter(self._filter)
+        for ident in self.registered:
+            _user32.UnregisterHotKey(wintypes.HWND(self.hwnd), ident)
+        self.registered.clear()
 
 
 # ---------------------------------------------------------------- 浮层
@@ -398,6 +560,8 @@ class Overlay(QWidget):
         self.win = win
         self._click_through = click_through
         self._drag_from: QPoint | None = None
+        # 用户按 F9 主动藏起来了：这时候 _track 不能因为「游戏在前台」又把它弹出来
+        self._user_hidden = False
         # 锚点是窗口内的相对比例，默认落在「套装描述」那块空白上：
         # 之前贴右缘顶部会压住副词条数值和角色列表，那是玩家真正要读的内容。
         self.anchor = anchor or DEFAULT_CARD_ANCHOR
@@ -492,7 +656,18 @@ class Overlay(QWidget):
         y = max(y, top + 8)
         self.move(int(x), int(y))
 
+    def toggle_visible(self) -> bool:
+        """F9：临时收起/放出浮层。返回当前是否可见。"""
+        self._user_hidden = not self._user_hidden
+        if self._user_hidden:
+            self.hide()
+        elif is_foreground(self.win):
+            self.show()
+        return not self._user_hidden
+
     def _track(self) -> None:
+        if self._user_hidden:
+            return
         if not is_foreground(self.win):
             if self.isVisible():
                 self.hide()
@@ -556,7 +731,25 @@ def run(data_dir: Path, top_n: int = 5, interval: float = 0.3,
     worker = MonitorWorker(monitor, interval=interval, verbose=verbose)
     worker.report.connect(card.show_report)
     worker.status.connect(card.show_status)
+    worker.pending.connect(lambda: card.set_pending(True))
+    worker.absent.connect(card.show_absent)
     worker.start()
+
+    keys = HotKeys(int(overlay.winId()))
+    keys.force.connect(worker.force_read)
+    if keys.failed:
+        print(f"热键注册失败：{', '.join(keys.failed)}（可能被其他程序占用）", flush=True)
+
+    def toggle_overlay() -> None:
+        # 藏起来时顺手停掉识别：看不见的东西没必要每 0.3 秒抓一次屏
+        if overlay.toggle_visible():
+            worker.resume()
+            print("浮层已显示", flush=True)
+        else:
+            worker.pause()
+            print("浮层已隐藏（F9 恢复）", flush=True)
+
+    keys.toggle.connect(toggle_overlay)
 
     if duration > 0:
         QTimer.singleShot(int(duration * 1000), app.quit)
@@ -564,6 +757,7 @@ def run(data_dir: Path, top_n: int = 5, interval: float = 0.3,
     ax, ay = overlay.anchor
     print(f"浮层已启动（{'鼠标穿透' if click_through else '可拖拽'}），"
           f"锚点 {ax:.3f},{ay:.3f}（窗口内相对位置，卡片左上角）。", flush=True)
+    print("F8 立即重读 · F9 显示/隐藏浮层", flush=True)
     if overlay.capture_excluded:
         print("自身捕获排除：生效（浮层不会出现在截图里）", flush=True)
     else:
@@ -574,6 +768,7 @@ def run(data_dir: Path, top_n: int = 5, interval: float = 0.3,
     try:
         app.exec()
     finally:
+        keys.stop()
         worker.stop()
         overlay.close()
     return 0

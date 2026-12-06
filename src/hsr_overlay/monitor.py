@@ -5,9 +5,12 @@
     呈现」不一样。如果把它写在 UI 里，「换个花样看分数」就要重写一遍识别链路。
     所以这里只依赖 game_data / locate / recognize / scoring，不碰任何 UI。
 
-两个防抖设计：
+四层防抖，每一层都在回答同一个问题「我现在读到的这帧，是不是玩家当前选中的那件」：
 1. 帧差：OCR 一次 200ms 以上，不能每帧都跑。先比 48x48 灰度缩略图，画面真变了才识别。
-2. 指纹：翻页时画面会连续变化好几帧，同一件遗器只上报一次。
+2. 稳定确认：翻页有 0.3~0.6s 的过渡动画，动画中间那帧会读成「部位是新的、副词条还是
+   旧的」。检测到变化后等 settle 毫秒再看一眼，两次签名一致才 OCR。
+3. 识别后复核：OCR 那 300ms 里玩家可能又翻了一页。读完再比一次签名，变了整份丢弃。
+4. 指纹：同一件遗器只上报一次。
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Callable, Iterable, Sequence
 
 from .capture import WindowInfo, grab, is_foreground
 from .game_data import GameData
@@ -75,6 +78,10 @@ class Monitor:
         debug_dir=None,
         max_debug_frames: int = 12,
         mask_rect=None,
+        settle: float = 0.14,
+        recheck: bool = True,
+        absent_after: int = 2,
+        on_pending: Callable[[], None] | None = None,
     ) -> None:
         self.data = data
         self.chars = list(chars)
@@ -99,6 +106,19 @@ class Monitor:
         self.seen = 0
         self.failures = 0
         self.last_note = ""
+
+        # 稳定确认与复核。settle=0 会退化成「检测到变化立刻 OCR」的老行为，
+        # 只有在帧率极低或需要极限延迟时才该这么做。
+        self.settle = settle
+        self.recheck = recheck
+        self.absent_after = absent_after
+        # 画面变了但还没读出结果时通知 UI：此刻卡片上的数字已经不代表当前选中的
+        # 那件遗器了，必须先标成「识别中」，否则用户会把旧分数当成新的。
+        self.on_pending = on_pending
+        # present: True=面板在，False=连续读不出来（视为不在场），None=还没判断
+        self.present: bool | None = None
+        self.fail_streak = 0
+        self.unsettled = 0
 
     # --- 内部 ---
 
@@ -126,21 +146,51 @@ class Monitor:
         shape = frame.shape if frame is not None else (self.win.height, self.win.width)
         return self.layout.crop_box(shape)
 
-    def _poll_frame(self, frame) -> RelicReport | None:
-        cur = frame_signature(crop(frame, self._crop_box(frame)))
-        if not frame_changed(self._sig, cur, self.change_threshold):
-            return None
-        self._sig = cur
+    def _signature(self, frame):
+        return frame_signature(crop(frame, self._crop_box(frame)))
 
+    @staticmethod
+    def _same(a, b) -> bool:
+        """两帧签名是否完全一致。阈值取 0：这里问的是「一个字都没动」，
+        和「变化大到值得识别」是两个不同的问题，不能共用同一个阈值。"""
+        return not frame_changed(a, b, 0.0)
+
+    def _capture(self):
+        frame = grab(self.win.to_rect())
+        self._blank_mask(frame)
+        return frame
+
+    def _read(self, frame) -> tuple[ParsedPanel, float]:
         started = time.perf_counter()
         panel = read_panel(frame, self.data, layout=self.layout)
+        return panel, (time.perf_counter() - started) * 1000
+
+    def _finish(self, frame, panel: ParsedPanel, elapsed: float) -> RelicReport | None:
         if panel.relic is None:
             self.failures += 1
+            self.fail_streak += 1
             self.last_note = "；".join(panel.warnings) or "未识别到完整遗器"
-            self._save_fail(frame, panel)
+            # 连续读不出来才算「面板不在」。第一次失败可能只是翻页动画没稳住，
+            # 这时候仍然值得留一张证据图，否则版面错位永远没人能复现。
+            if self.fail_streak >= self.absent_after:
+                self.present = False
+                self.last_note = "未检测到遗器面板"
+                # 关键：面板不在了就把去重指纹清掉。否则「关掉面板 → 再打开同一件」
+                # 会因为指纹相同被判为「没有变化」，卡片永远停在空状态——这正是
+                # 「浮窗和当前选中不一致」最隐蔽的一种。
+                self._key = None
+            else:
+                self._save_fail(frame, panel)
             return None
 
-        key = fingerprint(panel.relic)
+        self.fail_streak = 0
+        self.unsettled = 0
+        self.present = True
+        self.last_note = ""
+
+        # 套装名也算进指纹：+0 的遗器经常「同部位、同主词条、无副词条」，两件
+        # 不同套装的东西会撞成同一个指纹，翻页时卡片就会停在上一件的套装名上。
+        key = fingerprint(panel.relic) + (panel.set_name or "",)
         if key == self._key:
             return None
         self._key = key
@@ -152,25 +202,77 @@ class Monitor:
             panel=panel,
             top=tuple(top),
             check=validate_hits(panel.relic, self.data),
-            elapsed_ms=(time.perf_counter() - started) * 1000,
+            elapsed_ms=elapsed,
             at=time.monotonic(),
         )
 
+    def _poll_frame(self, frame, *, force: bool = False) -> RelicReport | None:
+        """离线/回放路径：调用方给的帧视作「已经是稳定帧」，不等、不复核。"""
+        cur = self._signature(frame)
+        if not force and not frame_changed(self._sig, cur, self.change_threshold):
+            return None
+        self._sig = cur
+        panel, elapsed = self._read(frame)
+        return self._finish(frame, panel, elapsed)
+
     # --- 对外 ---
 
-    def poll(self, frame: Sequence | None = None) -> RelicReport | None:
-        """抓一帧并处理。返回报告表示「发现了新的一件」；None 表示无变化/未读全。
+    def poll(self, frame: Sequence | None = None, *, force: bool = False) -> RelicReport | None:
+        """抓一帧并处理。返回报告表示「发现了新的一件」；None 表示无变化/未读全/画面未稳。
 
         传入 frame 可用于离线回放与测试，不传则实时抓取游戏窗口。
+        force=True 用于热键手动重读：跳过帧差判断，其余确认步骤照旧。
         """
-        if frame is None:
-            # 游戏不在前台时抓到的是别的窗口（桌面、资源管理器…），必然识别失败。
-            # 直接跳过，既不浪费一次 OCR，也不会往 fail/ 里灌无关截图。
-            if not is_foreground(self.win):
+        if frame is not None:
+            return self._poll_frame(frame, force=force)
+
+        # 游戏不在前台时抓到的是别的窗口（桌面、资源管理器…），必然识别失败。
+        # 直接跳过，既不浪费一次 OCR，也不会往 fail/ 里灌无关截图。
+        if not is_foreground(self.win):
+            self.present = None
+            return None
+
+        first = self._capture()
+        sig = self._signature(first)
+        if not force and self._sig is not None and self._same(sig, self._sig):
+            return None
+        self._sig = sig
+        if self.on_pending is not None:
+            self.on_pending()  # UI 立刻把旧数据标成过期，别让它冒充当前选中
+
+        frame_used, sig_stable = first, sig
+        if self.settle > 0:
+            time.sleep(self.settle)
+            second = self._capture()
+            sig2 = self._signature(second)
+            if not self._same(sig, sig2):
+                # 还在动（翻页动画、角色跑动）。这次不出结果。
+                self._sig = sig2
+                self.unsettled += 1
+                if self.unsettled >= 3:
+                    # 画面连续变化：不是「没打开面板」，是「读不出来」。
+                    # 不这么设的话，走路时卡片会永远停在「识别中」。
+                    self.present = False
+                    self.last_note = "画面持续变化，暂不识别"
                 return None
-            frame = grab(self.win.to_rect())
-            self._blank_mask(frame)
-        return self._poll_frame(frame)
+            frame_used, sig_stable = second, sig2
+
+        panel, elapsed = self._read(frame_used)
+
+        if self.recheck:
+            sig3 = self._signature(self._capture())
+            if not self._same(sig_stable, sig3):
+                # 识别这 300ms 里画面又变了：读到的可能是过渡帧，
+                # 也可能是玩家已经翻到下一件了——两种都不该显示。
+                self._sig = sig3
+                self.unsettled += 1
+                self.last_note = "识别期间画面又变了，已丢弃本次结果"
+                if self.unsettled >= 3:
+                    self.present = False
+                return None
+            self._sig = sig3
+
+        return self._finish(frame_used, panel, elapsed)
 
     def _blank_mask(self, frame) -> None:
         """把浮层占的那块涂黑（只在亲和性没设上时才会挂上）。"""

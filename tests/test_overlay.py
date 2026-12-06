@@ -251,3 +251,106 @@ def test_score_column_fits_range_text(app):
 
     width = QFontMetrics(QFont("Microsoft YaHei UI", 9)).horizontalAdvance("66.2~69.1%")
     assert W_SCORE >= width
+
+
+# ---------------------------------------------------------------- 识别中 / 面板不在
+
+
+def test_pending_dims_without_changing_geometry(app):
+    """「识别中」只压暗、不改高度。
+
+    翻页时卡片忽高忽低会把上面本来能读的词条遮住，比变灰更烦人；所以
+    pending 期间几何必须一动不动。
+    """
+    card = ReportCard()
+    card.set_data(DATA)
+    card.show_report(_report(4, top_n=5))
+    app.processEvents()
+    height = card.height()
+    assert height > 84
+
+    card.set_pending(True)
+    app.processEvents()
+    assert card.pending is True
+    assert card.height() == height
+
+    card.set_pending(False)
+    assert card.height() == height
+
+
+def test_absent_clears_the_stale_relic(app):
+    """关掉面板后不能留着上一件的分数：那是「当前选中」的最坏形态。"""
+    card = ReportCard()
+    card.set_data(DATA)
+    card.show_report(_report(4, top_n=5))
+    app.processEvents()
+    assert card.report is not None
+
+    card.show_absent("未检测到遗器面板")
+    app.processEvents()
+    assert card.report is None
+    assert card.height() == 84
+    assert card.pending is False
+
+
+def test_absent_is_idempotent(app):
+    """识别循环每 0.9 秒会再报一次「面板不在」，重复调用不该反复改尺寸。"""
+    card = ReportCard()
+    card.set_data(DATA)
+    card.show_absent("未检测到遗器面板")
+    heights = []
+    card.size_changed.connect(heights.append)
+    card.show_absent("未检测到遗器面板")
+    assert heights == []
+
+
+# ---------------------------------------------------------------- 热键
+
+
+def test_hotkey_ids_map_to_actions():
+    """WM_HOTKEY 的 wParam 是注册时的 id，映射错了就是按 F8 反而藏浮层。"""
+    from hsr_overlay.overlay import HotKeys
+
+    keys = HotKeys(0)  # hwnd 0 注册不上，但不影响 id→动作的映射
+    seen = []
+    keys.force.connect(lambda: seen.append("force"))
+    keys.toggle.connect(lambda: seen.append("toggle"))
+
+    keys.handle(1)
+    keys.handle(2)
+    keys.handle(99)  # 陌生 id 静默忽略
+    keys.stop()
+    assert seen == ["force", "toggle"]
+
+
+def test_wm_hotkey_message_reaches_the_window(app):
+    """投一条 WM_HOTKEY 给窗口，整条链路（消息 → 过滤器 → 信号）必须走通。
+
+    不用合成按键：系统级按键注入在多数机器上会被 UIPI 挡掉，测不出真伪。
+    这里测的是「消息来了之后我们做对事」，消息投递本身是 RegisterHotKey 的
+    职责，OS 已经保证。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    from PySide6.QtWidgets import QWidget
+
+    from hsr_overlay.overlay import HotKeys, WM_HOTKEY
+
+    holder = QWidget()
+    holder.resize(20, 20)
+    holder.show()
+    app.processEvents()
+
+    keys = HotKeys(int(holder.winId()))
+    fired = []
+    keys.toggle.connect(lambda: fired.append("toggle"))
+    keys.force.connect(lambda: fired.append("force"))
+
+    ctypes.windll.user32.PostMessageW(wintypes.HWND(int(holder.winId())),
+                                      WM_HOTKEY, 2, 0)
+    app.processEvents()
+
+    keys.stop()
+    holder.close()
+    assert fired == ["toggle"], f"WM_HOTKEY 没被处理：{fired}"
