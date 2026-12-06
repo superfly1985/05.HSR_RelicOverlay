@@ -75,3 +75,73 @@ def test_reset_allows_repeat(monitor):
     monitor.reset()
     assert monitor.poll_file(FRAME) is not None
     assert monitor.seen == 2
+
+
+# ---------------------------------------------------------------- 掩膜与前台判断
+
+
+def test_blank_mask_clears_exactly_the_card_rect(monitor):
+    """浮层盖在画面上时，那块像素必须涂黑，其余像素一个都不能动。
+
+    半透明窗口拿不到 WDA_EXCLUDEFROMCAPTURE（对 WS_EX_LAYERED 直接返回 FALSE），
+    所以浮层一定会在截图里露出来；不涂黑的话 OCR 会把卡片上的「手部 +0」
+    「攻击力 56」当成游戏面板读走，主词条校验必然失败。
+    """
+    import numpy as np
+
+    frame = np.full((1440, 2560, 3), 200, dtype=np.uint8)
+    rect = (1842, 864, 545, 368)  # 屏幕物理坐标
+    original = monitor.mask_rect
+    monitor.mask_rect = lambda: rect
+    try:
+        monitor._blank_mask(frame)
+    finally:
+        monitor.mask_rect = original
+
+    assert frame[864:864 + 368, 1842:1842 + 545].max() == 0, "卡片区没被涂黑"
+    # 边界外一格必须原样：少涂会漏字，多涂会把词条吃掉
+    assert frame[863, 1842].tolist() == [200, 200, 200]
+    assert frame[1232, 1842].tolist() == [200, 200, 200]
+    assert frame[900, 1841].tolist() == [200, 200, 200]
+    assert frame[900, 2387].tolist() == [200, 200, 200]
+
+
+def test_blank_mask_clips_to_frame(monitor):
+    """卡片贴在窗口边缘时矩形会伸出帧外，不能反向索引把数组搞乱。"""
+    import numpy as np
+
+    frame = np.full((720, 1280, 3), 200, dtype=np.uint8)
+    original = monitor.mask_rect
+    monitor.mask_rect = lambda: (1200, 600, 400, 400)  # 右下角外溢
+    try:
+        monitor._blank_mask(frame)
+    finally:
+        monitor.mask_rect = original
+
+    assert frame[600:, 1200:].max() == 0
+    assert frame[599, 1200].tolist() == [200, 200, 200]
+
+
+def test_no_mask_means_frame_untouched(monitor):
+    """没挂掩膜（亲和性生效，或纯离线回放）时不许改像素。"""
+    import numpy as np
+
+    frame = np.full((720, 1280, 3), 200, dtype=np.uint8)
+    assert monitor.mask_rect is None
+    monitor._blank_mask(frame)
+    assert frame.min() == 200
+
+
+def test_poll_skips_capture_when_game_not_foreground(monitor, monkeypatch):
+    """游戏不在前台时抓到的是别的窗口，必然识别失败。
+
+    之前这些帧还会被 --save-fail 存下来，fail/ 里一半是桌面截图，排查时反而
+    更费劲。直接跳过：省一次 OCR，也不污染失败样本。
+    """
+    import hsr_overlay.monitor as m
+
+    grabbed = []
+    monkeypatch.setattr(m, "is_foreground", lambda win: False)
+    monkeypatch.setattr(m, "grab", lambda rect: grabbed.append(rect))
+    assert monitor.poll() is None
+    assert grabbed == [], "不在前台还去抓帧"

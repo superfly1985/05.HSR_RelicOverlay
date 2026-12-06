@@ -58,6 +58,20 @@ def exclude_from_capture(hwnd: int) -> bool:
     )
 
 
+def capture_excluded(hwnd: int) -> bool:
+    """回读实际生效的亲和性。
+
+    不能只看 SetWindowDisplayAffinity 的返回值：改扩展样式（WS_EX_LAYERED 等）
+    会让 DWM 重建合成表面，之前设的亲和性被**静默清掉**，调用过也是白调。
+    实测就是这样——设置成功、读回来却是 0，于是浮层把自己画进了截图，
+    OCR 把卡片上的「手部 +0」「攻击力 56」当成游戏面板读走，主词条校验全灭。
+    """
+    value = wintypes.DWORD(0)
+    if not _user32.GetWindowDisplayAffinity(wintypes.HWND(hwnd), ctypes.byref(value)):
+        return False
+    return value.value == WDA_EXCLUDEFROMCAPTURE
+
+
 def window_rect(win: WindowInfo) -> tuple[int, int, int, int]:
     rect = wintypes.RECT()
     if not _user32.GetWindowRect(wintypes.HWND(win.hwnd), ctypes.byref(rect)):
@@ -67,7 +81,9 @@ def window_rect(win: WindowInfo) -> tuple[int, int, int, int]:
 
 # ---------------------------------------------------------------- 配色
 
-BG = QColor(14, 16, 22, 236)
+# 不透明度：236 看着「够黑」，实际底下亮色文字还能透出 7%（灰字在近黑底上
+# 反而更显眼），盖着套装描述时两段文字会糊在一起。250 之后透出量 2%，近乎全遮。
+BG = QColor(12, 14, 20, 255)
 BORDER = QColor(255, 255, 255, 26)
 TEXT = QColor(232, 234, 240)
 DIM = QColor(146, 152, 168)
@@ -77,8 +93,9 @@ CYAN = QColor(125, 211, 252)
 SLATE = QColor(120, 128, 145)
 
 # 卡片宽度：一行要排下「序号 名字 适配数 主属性 4~5 个词条标记 得分」。
-# 320px 级放不下，实测 424px 是 1440p 下既不挤、也不越出面板右缘的折中值。
-CARD_W = 440
+# 宽度是量出来的，不是拍的：主属性列要放下 35px 的「生命%」，四个标记格各要
+# 放下 42px 的「生命%+1」（7.5pt），得分列要放下 68px 的「62.0~67.1%」（9pt）。
+CARD_W = 460
 PAD = 14
 
 # 行距与列位：paint 与 _plan 共用，避免两处各写一套导致内容被裁
@@ -91,10 +108,11 @@ CHAR_ROW_H = 22
 
 COL_IDX = PAD
 COL_NAME = PAD + 16
-W_NAME = 62
+W_NAME = 64
+W_HIT = 24
 COL_HIT = COL_NAME + W_NAME + 8
-COL_MAIN = COL_HIT + 26
-W_MAIN = 30
+COL_MAIN = COL_HIT + W_HIT
+W_MAIN = 40
 COL_MARK = COL_MAIN + W_MAIN
 W_SCORE = 72
 COL_SCORE = CARD_W - PAD - W_SCORE
@@ -291,13 +309,13 @@ class ReportCard(QWidget):
             # 适配属性数：主 1 + 命中的副词条条数
             p.setFont(QFont("Microsoft YaHei UI", 8))
             p.setPen(GOLD if b.hits >= 5 else DIM)
-            p.drawText(QRect(COL_HIT, y, 26, 20), Qt.AlignLeft | Qt.AlignVCenter,
+            p.drawText(QRect(COL_HIT, y, W_HIT, 20), Qt.AlignLeft | Qt.AlignVCenter,
                        f"{b.hits}项")
 
             # 主属性：只显示适配的（不适配就留空，列位仍然对齐）
             if b.main_ok:
                 p.setPen(GOLD)
-                p.drawText(QRect(COL_MAIN, y, W_MAIN, 20),
+                p.drawText(QRect(COL_MAIN, y, W_MAIN - 4, 20),
                            Qt.AlignLeft | Qt.AlignVCenter, b.main_name)
 
             # 副属性标记：按该角色的优势顺序，命中 +1，没有 +0
@@ -404,16 +422,40 @@ class Overlay(QWidget):
             self.show()
 
         hwnd = int(self.winId())
-        exclude_from_capture(hwnd)
         if click_through:
             self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             set_click_through(hwnd, True)
+        # 顺序很要紧：必须最后设亲和性。上面的 set_click_through 改的是
+        # WS_EX_LAYERED，会让 DWM 重建合成表面并把已设的亲和性清掉。
+        exclude_from_capture(hwnd)
+        self.capture_excluded = capture_excluded(hwnd)
 
         # 每 200ms 检查游戏窗口位置：只是一种极轻的 GetWindowRect，
         # 比 SetWinEventHook 简单可靠，空闲开销可忽略。
         self._follow = QTimer(self)
         self._follow.timeout.connect(self._track)
         self._follow.start(200)
+
+    # --- 自身捕获 ---
+
+    def showEvent(self, event) -> None:  # noqa: N802 Qt 命名
+        """每次显示后再补一次亲和性。
+
+        hide()/show() 不重建 HWND，但外部的窗口样式变更（游戏切全屏、DWM 切换
+        合成模式）会顺手把亲和性清掉；补设一次的成本是一次 user32 调用。
+        """
+        super().showEvent(event)
+        hwnd = int(self.winId())
+        exclude_from_capture(hwnd)
+        self.capture_excluded = capture_excluded(hwnd)
+
+    def screen_rect(self) -> tuple[int, int, int, int]:
+        """自己当前的屏幕物理像素矩形（left, top, width, height）。
+
+        用 Win32 读而不是 geometry()：geometry 是 Qt 逻辑坐标，高 DPI 下和
+        截图拿到物理像素对不上，掩膜会错位。
+        """
+        return window_rect(WindowInfo(int(self.winId()), "", 0, 0, 0, 0))
 
     # --- 尺寸 ---
 
@@ -433,6 +475,12 @@ class Overlay(QWidget):
 
     def _apply_position(self) -> None:
         left, top, width, height = window_rect(self.win)
+        # window_rect 返回的是**物理像素**（Win32），而 move()/resize() 吃的是
+        # Qt 逻辑像素。系统缩放 125% 时两者差 1.24 倍，直接把物理值喂给 move()
+        # 会让卡片整体往右下飘 24%，于是「锚在描述区」实际落在副词条上。
+        dpr = self.devicePixelRatioF() or 1.0
+        left, top = left / dpr, top / dpr
+        width, height = width / dpr, height / dpr
         ax, ay = self.anchor
         # 锚点按「卡片左上角」解释，再夹住四边：窗口越小越可能顶出去，
         # 夹一下总比露出一半在屏幕外好。
@@ -442,7 +490,7 @@ class Overlay(QWidget):
         x = max(x, left + 8)
         y = min(y, top + height - self.height() - 8)
         y = max(y, top + 8)
-        self.move(x, y)
+        self.move(int(x), int(y))
 
     def _track(self) -> None:
         if not is_foreground(self.win):
@@ -500,8 +548,11 @@ def run(data_dir: Path, top_n: int = 5, interval: float = 0.3,
     card.show_status("打开遗器详情，自动显示评分")
 
     overlay = Overlay(card, win, click_through=click_through, anchor=anchor or layout.card)
+    # 亲和性没设上就只能退回涂黑：卡片会被自己的 OCR 读成游戏面板，
+    # 症状是「部位 2 没有主词条 CriticalChanceBase」这类莫名其妙的校验失败。
+    mask = None if overlay.capture_excluded else overlay.screen_rect
     monitor = Monitor(data, chars.values(), win, layout=layout, top_n=top_n,
-                      debug_dir=debug_dir)
+                      debug_dir=debug_dir, mask_rect=mask)
     worker = MonitorWorker(monitor, interval=interval, verbose=verbose)
     worker.report.connect(card.show_report)
     worker.status.connect(card.show_status)
@@ -513,6 +564,12 @@ def run(data_dir: Path, top_n: int = 5, interval: float = 0.3,
     ax, ay = overlay.anchor
     print(f"浮层已启动（{'鼠标穿透' if click_through else '可拖拽'}），"
           f"锚点 {ax:.3f},{ay:.3f}（窗口内相对位置，卡片左上角）。", flush=True)
+    if overlay.capture_excluded:
+        print("自身捕获排除：生效（浮层不会出现在截图里）", flush=True)
+    else:
+        # 半透明窗口 = WS_EX_LAYERED，而 SetWindowDisplayAffinity 对分层窗口
+        # 直接返回 FALSE（不是权限问题，是 API 限制），所以只能退回涂黑。
+        print("自身捕获排除：分层窗口不支持隐身，已改为截图上涂黑卡片区域", flush=True)
     print("Ctrl+C 结束。" if duration == 0 else f"{duration:.0f} 秒后自动结束。", flush=True)
     try:
         app.exec()

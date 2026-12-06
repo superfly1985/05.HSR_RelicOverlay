@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
-from .capture import WindowInfo, grab
+from .capture import WindowInfo, grab, is_foreground
 from .game_data import GameData
 from .locate import crop, frame_changed, frame_signature
 from .models import CharacterScore, Relic, ScoreBreakdown
@@ -74,6 +74,7 @@ class Monitor:
         change_threshold: float = 1.5,
         debug_dir=None,
         max_debug_frames: int = 12,
+        mask_rect=None,
     ) -> None:
         self.data = data
         self.chars = list(chars)
@@ -81,6 +82,12 @@ class Monitor:
         self.layout = layout
         self.top_n = top_n
         self.change_threshold = change_threshold
+        # 兜底掩膜：返回屏幕物理坐标 (left, top, w, h) 的回调。
+        # 正常情况下浮层已经对截图 API 隐形（WDA_EXCLUDEFROMCAPTURE），根本不需要
+        # 掩膜——那样反而会把卡片下面本来能读到的游戏文字涂掉。只有当亲和性设不上
+        # （老版本 Windows 返回 FALSE）才退回涂黑，宁可少读几行，也不能把自己的
+        # 卡片当游戏面板读进去。
+        self.mask_rect = mask_rect
         # 识别失败时把「OCR 实际看到的画面」存下来，这是唯一能定位版面错位的证据。
         # 不存的话只能看到「未识别到部位」这种告警，没法判断是界面换了还是识别坏了。
         self.debug_dir = debug_dir
@@ -157,8 +164,29 @@ class Monitor:
         传入 frame 可用于离线回放与测试，不传则实时抓取游戏窗口。
         """
         if frame is None:
+            # 游戏不在前台时抓到的是别的窗口（桌面、资源管理器…），必然识别失败。
+            # 直接跳过，既不浪费一次 OCR，也不会往 fail/ 里灌无关截图。
+            if not is_foreground(self.win):
+                return None
             frame = grab(self.win.to_rect())
+            self._blank_mask(frame)
         return self._poll_frame(frame)
+
+    def _blank_mask(self, frame) -> None:
+        """把浮层占的那块涂黑（只在亲和性没设上时才会挂上）。"""
+        if self.mask_rect is None:
+            return
+        rect = self.mask_rect()
+        if not rect:
+            return
+        left, top, width, height = rect
+        # 屏幕坐标 → 帧内坐标；grab 的原点是游戏窗口左上角
+        x0 = max(0, left - self.win.left)
+        y0 = max(0, top - self.win.top)
+        x1 = min(frame.shape[1], x0 + width)
+        y1 = min(frame.shape[0], y0 + height)
+        if x1 > x0 and y1 > y0:
+            frame[y0:y1, x0:x1] = 0
 
     def poll_file(self, path) -> RelicReport | None:
         """从截图文件走同一条链路（测试与回归用）。"""

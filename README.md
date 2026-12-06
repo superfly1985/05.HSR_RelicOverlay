@@ -17,8 +17,8 @@
 | M1 需求冻结 | ✅ D1–D5 已定，见 `docs/02-决策记录.md` |
 | M2.1 数据层 | ✅ 真实游戏数据 + SRS-N 打分 |
 | M2.2 识别层 | ✅ 截图 → OCR → 解析 → 吸附 → 打分 |
-| M2.3 实机验证 | ✅ 三个真实 UI 差异已修正，82 项测试 |
-| M3.1 浮层 | ✅ 透明置顶跟随 + 鼠标穿透 + 排除自身捕获 |
+| M2.3 实机验证 | ✅ 三个真实 UI 差异已修正，90 项测试 |
+| M3.1 浮层 | ✅ 置顶跟随 + 鼠标穿透 + 截图时把自己的区域涂黑 |
 | M3.2 版面与适配视图 | ✅ 卡片落在套装描述区，每角色给适配数/标记/满级区间 |
 | M3.5 F8/F9 | ⬜ 待抓包样本 |
 | M4 打包 | ⬜ |
@@ -28,7 +28,8 @@
 | 环节 | 耗时 |
 |---|---|
 | 整帧 OCR | 1397 ms |
-| 裁到详情面板 | **210 ms** |
+| 裁到详情面板 | **245 ms** |
+| 抓帧（mss） | 35 ms |
 | 打分（99 角色） | 2 ms |
 | 画面无变化时的单轮开销 | 约 3 ms（只比缩略图，不跑 OCR） |
 
@@ -51,8 +52,8 @@ PYTHONPATH=src python -m hsr_overlay.cli overlay
 「套装效果描述」块上，不压主词条和副词条；位置不满意可以调：
 
 ```bash
-PYTHONPATH=src python -m hsr_overlay.cli overlay --anchor 0.72,0.455   # 临时试
-PYTHONPATH=src python -m hsr_overlay.cli anchor 0.72 0.50              # 改写 layout.json
+PYTHONPATH=src python -m hsr_overlay.cli overlay --anchor 0.72,0.60   # 临时试
+PYTHONPATH=src python -m hsr_overlay.cli anchor 0.72 0.62              # 改写 layout.json
 PYTHONPATH=src python -m hsr_overlay.cli anchor                        # 看当前值
 ```
 
@@ -83,7 +84,7 @@ PYTHONPATH=src python -m hsr_overlay.cli watch                     # 翻一件�
 │   └── cli.py         命令行
 ├── scripts/           bootstrap_data.py（数据生成 + 一致性校验）
 │                     render_card.py（离线渲染卡片 PNG，调版面用）
-├── tests/             82 项测试，含真实 UI 回归夹具与字体度量
+├── tests/             90 项测试，含真实 UI 回归夹具与字体度量
 ├── data/              运行时数据（除 layout.json 外不入库）
 └── docs/
     ├── 01-需求说明.md
@@ -112,7 +113,8 @@ PYTHONPATH=src python -m hsr_overlay.cli watch                     # 翻一件�
 | 角色适配视图 | 主属性只显示适配的；副词条按角色优势顺序标 +1/+0，并给适配数 |
 | 未满级遗器 | 给强化到 +15 的得分区间（全歪 ~ 全中优势属性）；满级给确定值 |
 | 排序口径 | 按满级上界降序——答「值得练给谁」，而不是「现在多少分」 |
-| 浮层自身干扰 | `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`，让浮层对自己的截图不可见 |
+| 浮层自身干扰 | 半透明=分层窗口，`WDA_EXCLUDEFROMCAPTURE` 用不了 → 截图后把卡片区域涂黑 |
+| 坐标单位 | 位置按物理像素算、按 Qt 逻辑像素摆（125% 缩放差 24%，别混用） |
 
 ## 相关项目
 

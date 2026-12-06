@@ -132,17 +132,22 @@ def test_card_respects_window_edges(app):
     card.show_report(_report(4, top_n=5))
     app.processEvents()
 
-    geo = overlay.geometry()
-    assert geo.left() >= win.left and geo.top() >= win.top
-    assert geo.left() + geo.width() <= win.left + win.width
-    assert geo.top() + geo.height() <= win.top + win.height
+    left, top, w, h = overlay.screen_rect()
+    assert left >= win.left and top >= win.top
+    assert left + w <= win.left + win.width
+    assert top + h <= win.top + win.height
 
 
-def test_default_anchor_lands_on_set_description(app):
-    """默认锚点要落在套装描述区：既不压主词条/副词条数值，也不越出面板。
+def test_default_anchor_clears_ocr_panel(app):
+    """默认锚点必须落在 OCR 面板裁剪区**之外**。
 
-    这是用户明确提的第一条：之前贴右缘顶部会把副词条数值挡住。
+    两层含义：
+    1. 用户要的「别盖原属性」——面板里是主词条和副词条，卡片不能进去。
+    2. 半透明窗口没法对截图隐身（WDA_EXCLUDEFROMCAPTURE 对分层窗口返回 FALSE），
+       只能靠截图前涂黑；卡片一旦踏进裁剪区，被涂黑的就是游戏自己的词条。
     """
+    from hsr_overlay.locate import load_layout  # noqa: PLC0415
+
     win = WindowInfo(0, "test", 0, 0, 2560, 1440)
     card = ReportCard()
     card.set_data(DATA)
@@ -150,10 +155,74 @@ def test_default_anchor_lands_on_set_description(app):
     card.show_report(_report(4, top_n=5))
     app.processEvents()
 
-    top_ratio = overlay.y() / win.height
-    # 1440p 实测：副词条最后一行的底边在 0.44 左右，套装标题从 0.49 开始
-    assert 0.43 <= top_ratio <= 0.50, f"锚点竖直位置 {top_ratio:.3f} 会压到词条"
-    assert overlay.x() + CARD_W <= win.width, "卡片不能越出窗口右缘"
+    left, top, width, height = overlay.screen_rect()
+    box = load_layout(DATA_DIR).crop_box((win.height, win.width))
+    assert box is not None
+    x0, y0, x1, y1 = box
+    assert left >= x1 or top >= y1, (
+        f"卡片 ({left},{top},{width},{height}) 压进了 OCR 裁剪区 {box}"
+    )
+    assert top + height <= win.top + win.height, "卡片不能越出窗口底边"
+
+
+def test_position_is_converted_from_physical_to_logical_pixels(app):
+    """锚点是相对比例，位置必须按物理像素算、按 Qt 逻辑像素摆。
+
+    系统缩放 125%（这台机器 dpr 1.2396）时，把 Win32 给的物理坐标直接喂给
+    move() 会让卡片往右下多飘 24%：标称「0.60 的竖直位置」实际落在 0.746，
+    于是「落在套装描述区」变成「压在副词条上」。
+    """
+    win = WindowInfo(0, "test", 0, 0, 2560, 1440)
+    card = ReportCard()
+    card.set_data(DATA)
+    overlay = Overlay(card, win, visible=False, anchor=(0.72, 0.60))
+    card.show_report(_report(4, top_n=5))
+    app.processEvents()
+
+    left, top, _w, _h = overlay.screen_rect()
+    ratio_x, ratio_y = left / win.width, top / win.height
+    assert ratio_x == pytest.approx(0.72, abs=0.01), f"水平落点 {ratio_x:.3f} 偏了"
+    assert ratio_y == pytest.approx(0.60, abs=0.01), f"竖直落点 {ratio_y:.3f} 偏了"
+
+
+def test_layered_window_cannot_hide_from_capture(app):
+    """半透明浮层拿不到截图隐身，所以必须挂兜底掩膜。
+
+    这条不是「测试 API 行为」，是守住一个已经踩过的坑：改了设置顺序、以为
+    亲和性生效，实际它被 WS_EX_LAYERED 挡掉，于是浮层把自己画进了截图，OCR
+    把卡片上的「手部 +0」「攻击力 56」当成游戏面板，主词条校验全灭。
+    """
+    from hsr_overlay.overlay import capture_excluded  # noqa: PLC0415
+
+    card = ReportCard()
+    card.set_data(DATA)
+    overlay = Overlay(card, WindowInfo(0, "test", 0, 0, 2560, 1440), visible=False)
+    assert overlay.capture_excluded is capture_excluded(int(overlay.winId()))
+    if not overlay.capture_excluded:
+        left, top, w, h = overlay.screen_rect()
+        assert w > 100 and h > 40, "拿不到隐身时必须能报出自身矩形给掩膜用"
+
+
+def test_name_column_fits_widest_character_name(app):
+    """名字列要放下「托帕&账账」这种 5 字带符号的，否则被省略成「托帕&…」。"""
+    from PySide6.QtGui import QFont, QFontMetrics  # noqa: PLC0415
+
+    from hsr_overlay.overlay import W_NAME  # noqa: PLC0415
+
+    width = QFontMetrics(QFont("Microsoft YaHei UI", 9)).horizontalAdvance("托帕&账账")
+    assert W_NAME >= width
+
+
+def test_main_column_does_not_spill_into_marks(app):
+    """主属性列要放下 8pt 的「生命%」（35px），不能糊到后面的标记列。"""
+    from PySide6.QtGui import QFont, QFontMetrics  # noqa: PLC0415
+
+    from hsr_overlay.overlay import COL_MAIN, COL_MARK  # noqa: PLC0415
+
+    width = QFontMetrics(QFont("Microsoft YaHei UI", 8)).horizontalAdvance("生命%")
+    assert COL_MARK - COL_MAIN >= width + 4, (
+        f"主属性列只有 {COL_MARK - COL_MAIN}px，放不下 {width}px 的「生命%」"
+    )
 
 
 def test_mark_cells_fit_longest_label(app):
