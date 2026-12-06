@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Node
+node_modules/
+dist/
+dist-electron/
+release/
+
+# 本地数据（遗器库、OCR 截图、调试帧）
+data/
+captures/
+debug/
+*.local.json
+
+# 依赖与环境
+.env
+.env.local
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
