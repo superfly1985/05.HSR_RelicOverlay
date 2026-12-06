@@ -73,6 +73,7 @@ def test_menu_defaults_match_state(app):
     assert tray.act_top[8].isChecked()
     assert sum(1 for a in tray.act_top.values() if a.isChecked()) == 1
     assert tray.act_click_through.isChecked() is False
+    assert tray.act_page_gate.isChecked() is True
     assert tray.act_toggle.isChecked() is True
     # 标签是「显示浮层」：勾上 = 正在显示，勾掉 = 收起了
     assert tray.act_toggle.text() == "显示浮层"
@@ -115,6 +116,19 @@ def test_click_through_action_emits_state(app):
     assert got == [False]
 
 
+def test_page_gate_action_emits_state(app):
+    """门控误判时用户必须能关掉它——关掉是唯一能让「永不识别」恢复的操作。"""
+    tray = Tray(page_gate=True)
+    got: list[bool] = []
+    tray.page_gate_changed.connect(got.append)
+    tray.act_page_gate.trigger()
+    assert got == [False]
+    assert tray.act_page_gate.isChecked() is False
+    tray.set_page_gate(True)
+    assert tray.act_page_gate.isChecked() is True
+    assert got == [False], "set_page_gate 是回写状态，不能反过来再发信号"
+
+
 def test_status_is_read_only(app):
     """状态行只是显示，能点会让人以为点一下能刷新。"""
     tray = Tray()
@@ -148,6 +162,13 @@ def test_settings_roundtrip(tmp_path: Path):
     assert loaded.top_n == 8
     assert loaded.click_through is False
     assert loaded.anchor == (0.31, 0.42)
+
+
+def test_page_gate_roundtrip(tmp_path: Path):
+    save_settings(tmp_path, Settings(page_gate=False))
+    assert load_settings(tmp_path).page_gate is False
+    save_settings(tmp_path, Settings(page_gate=True))
+    assert load_settings(tmp_path).page_gate is True
 
 
 def test_missing_settings_use_defaults(tmp_path: Path):

@@ -31,6 +31,9 @@ class Settings:
     click_through: bool = True
     # 用户拖过卡片后记在这里（窗口内相对比例）。None = 用 layout.json 校准值。
     anchor: tuple[float, float] | None = None
+    # 页面门控：只在上衣背包-遗器页识别。关掉它等于退回「靠识别失败判页面」，
+    # 是误判时的救命开关（门控若把真页面判成「不在」，就永远不识别了）。
+    page_gate: bool = True
 
     def normalized(self) -> Settings:
         """把越界值夹回合法范围——手改过的 json 什么样都可能。"""
@@ -44,7 +47,10 @@ class Settings:
             else:
                 anchor = (min(1.0, max(0.0, ax)), min(1.0, max(0.0, ay)))
         return Settings(
-            top_n=top_n, click_through=bool(self.click_through), anchor=anchor
+            top_n=top_n,
+            click_through=bool(self.click_through),
+            anchor=anchor,
+            page_gate=bool(self.page_gate),
         )
 
 
@@ -66,6 +72,7 @@ def load_settings(data_dir: str | Path) -> Settings:
             top_n=int(raw.get("top_n", DEFAULT_TOP_N)),
             click_through=bool(raw.get("click_through", True)),
             anchor=None if anchor is None else (anchor[0], anchor[1]),
+            page_gate=bool(raw.get("page_gate", True)),
         ).normalized()
     except (TypeError, ValueError, IndexError):
         return Settings()
@@ -78,6 +85,7 @@ def save_settings(data_dir: str | Path, settings: Settings) -> Path:
         "top_n": settings.top_n,
         "click_through": settings.click_through,
         "anchor": list(settings.anchor) if settings.anchor else None,
+        "page_gate": settings.page_gate,
         "_note": "界面上的改动会自动写回这里；删掉此文件即恢复默认。",
     }
     try:

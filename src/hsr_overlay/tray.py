@@ -116,11 +116,13 @@ class Tray(QObject):
     force = Signal()                  # 立即重读（等同 F8）
     top_n_changed = Signal(int)       # 显示几条角色
     click_through_changed = Signal(bool)
+    page_gate_changed = Signal(bool)
     open_captures = Signal()
     reset_anchor = Signal()
     quit = Signal()
 
     def __init__(self, *, top_n: int = 5, click_through: bool = True,
+                 page_gate: bool = True,
                  active: bool = True, parent=None) -> None:
         super().__init__(parent)
         self._icon_active = active
@@ -164,6 +166,14 @@ class Tray(QObject):
             lambda checked=False: self.click_through_changed.emit(bool(checked))
         )
 
+        # 门控是双刃剑：判「不在」就一次都不识别，误判时用户必须能关掉它。
+        self.act_page_gate = QAction("只在背包-遗器页识别", self.menu)
+        self.act_page_gate.setCheckable(True)
+        self.act_page_gate.setChecked(page_gate)
+        self.act_page_gate.triggered.connect(
+            lambda checked=False: self.page_gate_changed.emit(bool(checked))
+        )
+
         self.act_reset_anchor = QAction("位置恢复默认", self.menu)
         self.act_reset_anchor.triggered.connect(self.reset_anchor.emit)
 
@@ -181,6 +191,7 @@ class Tray(QObject):
         self.menu.addSeparator()
         self.menu.addMenu(self.menu_top)
         self.menu.addAction(self.act_click_through)
+        self.menu.addAction(self.act_page_gate)
         self.menu.addAction(self.act_reset_anchor)
         self.menu.addSeparator()
         self.menu.addAction(self.act_status)
@@ -221,6 +232,11 @@ class Tray(QObject):
         self.act_click_through.blockSignals(True)
         self.act_click_through.setChecked(on)
         self.act_click_through.blockSignals(False)
+
+    def set_page_gate(self, on: bool) -> None:
+        self.act_page_gate.blockSignals(True)
+        self.act_page_gate.setChecked(on)
+        self.act_page_gate.blockSignals(False)
 
     def set_status(self, text: str) -> None:
         self.act_status.setText(text)

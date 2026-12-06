@@ -36,6 +36,7 @@ python scripts/bootstrap_data.py --starrailres ./StarRailRes --srs ./StarRailSco
 | `affix_names.json` | `{prop: {name, percent}}`，OCR 反查用 | StarRailRes `properties.json` |
 | `relic_sets.json` | `{setId: "套装名"}` | StarRailRes `relic_sets.json` |
 | `relic_recommend.json` | `{charId: {sets, planar}}` + 快照上限 | 游戏客户端 `AvatarRelicRecommend` 表 |
+| `layout.json` | 版面校准：`panel` 裁剪框、`card` 浮层锚点、`gate` 门控区、`motion` 变化侦测区 | 实机量取（`capture --grid`） |
 | `meta.json` | 生成溯源：上游 commit、各表条目数 | 生成时写入 |
 | `upstream/AvatarRelicRecommend.json` | 官方遗器推荐表原始转储（未加工） | 见下节 |
 | `layout.json` | 可选：面板裁剪比例（手工校准生成） | [`05-识别与校准.md`](../docs/05-识别与校准.md) |
@@ -63,6 +64,19 @@ python scripts/import_relic_recommend.py
 覆盖率会打在 `doctor` 里。当前快照 62/99 个角色，缺的是 3.x/4.x 新角色——这些角色
 只做单词条筛选，卡片上名字后标 `?`，提示「套装这一道没校验」。拿到更新版本的转储后
 重跑一次即可补齐。
+
+## 版面校准（layout.json）
+
+| 字段 | 含义 | 怎么量 |
+|---|---|---|
+| `panel` | 右侧详情面板裁剪框 `[left, top, w, h]`（整帧比例） | `capture --grid` 打网格量四边 |
+| `card` | 浮层卡片左上角落点 | 拖到合适位置后托盘「位置恢复默认」写回 |
+| `gate` | 左上角「背包」标签图标所在小方块 | 量图标本体四边，**不要外扩**（外扩会把背景算进去，稀释米黄占比） |
+| `motion` | 变化侦测的三块纯文字区 | 必须避开图标列、遗器大图、关闭按钮 |
+
+`gate` 判定「这个页面要不要识别」，`motion` 判定「这件遗器换了没有」。
+两者的取舍方向相反：`gate` 宁可放过（漏判只多一次 OCR），`motion` 宁可敏感
+（漏判会把上一件的分数显示成这一件的）。
 
 ## 硬性约束
 

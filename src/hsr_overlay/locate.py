@@ -35,8 +35,29 @@ class Layout:
     # 浮层卡片左上角在窗口内的相对位置（0~1）。默认落在「套装效果描述」那块
     # 空白上：那里字少、不压词条数值，是唯一能放大卡片又不动原属性的位置。
     card: tuple[float, float] = DEFAULT_CARD_ANCHOR
+    # 页面门控：左上角「背包」标签图标的框。图标在 = 处在背包界面，可以识别；
+    # 不在 = 战斗/地图/对话，一次 OCR 都不用跑。None 表示不门控（老行为）。
+    gate: tuple[float, float, float, float] | None = None
+    # 变化侦测区：只取「文字列」，把图标列、遗器大图、关闭按钮排除在外。
+    # 空表示退回整块 panel（老行为）。
+    motion: tuple[tuple[float, float, float, float], ...] = ()
     notes: str = ""
     extra: dict[str, object] = field(default_factory=dict)
+
+    @staticmethod
+    def box_px(
+        box: Sequence[float], frame_shape: Sequence[int]
+    ) -> tuple[int, int, int, int] | None:
+        """(left, top, width, height) 比例 → (x0, y0, x1, y1) 像素。"""
+        height, width = int(frame_shape[0]), int(frame_shape[1])
+        left, top, w, h = box
+        x0 = max(0, int(round(left * width)))
+        y0 = max(0, int(round(top * height)))
+        x1 = min(width, int(round((left + w) * width)))
+        y1 = min(height, int(round((top + h) * height)))
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            return None
+        return x0, y0, x1, y1
 
     def crop_box(self, frame_shape: Sequence[int]) -> tuple[int, int, int, int] | None:
         """返回 (x0, y0, x1, y1) 像素坐标；None 表示整帧。"""
@@ -52,12 +73,21 @@ class Layout:
             return None
         return x0, y0, x1, y1
 
+    def gate_box(self, frame_shape: Sequence[int]) -> tuple[int, int, int, int] | None:
+        return self.box_px(self.gate, frame_shape) if self.gate else None
+
+    def motion_boxes(self, frame_shape: Sequence[int]) -> list[tuple[int, int, int, int]]:
+        boxes = [self.box_px(b, frame_shape) for b in self.motion]
+        return [b for b in boxes if b is not None]
+
     def to_json(self) -> dict[str, object]:
         return {
             "name": self.name,
             "reference": list(self.reference),
             "panel": list(self.panel) if self.panel else None,
             "card": list(self.card),
+            "gate": list(self.gate) if self.gate else None,
+            "motion": [list(b) for b in self.motion] or None,
             "notes": self.notes,
             **self.extra,
         }
@@ -70,16 +100,20 @@ def load_layout(data_dir: str | Path) -> Layout:
     raw = json.loads(path.read_text(encoding="utf-8"))
     panel = raw.get("panel")
     card = raw.get("card") or DEFAULT_CARD_ANCHOR
+    gate = raw.get("gate")
+    motion = raw.get("motion") or ()
     return Layout(
         name=str(raw.get("name", "default")),
         reference=tuple(raw.get("reference") or (1920, 1080)),  # type: ignore[arg-type]
         panel=tuple(panel) if panel else None,  # type: ignore[arg-type]
         card=(float(card[0]), float(card[1])),  # type: ignore[arg-type]
+        gate=tuple(float(v) for v in gate) if gate else None,  # type: ignore[arg-type]
+        motion=tuple(tuple(float(v) for v in b) for b in motion),  # type: ignore[misc]
         notes=str(raw.get("notes", "")),
         extra={
             k: v
             for k, v in raw.items()
-            if k not in {"name", "reference", "panel", "card", "notes"}
+            if k not in {"name", "reference", "panel", "card", "gate", "motion", "notes"}
         },
     )
 

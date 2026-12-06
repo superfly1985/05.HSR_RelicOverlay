@@ -825,6 +825,7 @@ def run(data_dir: Path, top_n: int | None = None, interval: float = 0.3,
     settings = load_settings(data_dir)
     top_n = settings.top_n if top_n is None else top_n
     click_through = settings.click_through if click_through is None else click_through
+    page_gate = settings.page_gate
     if anchor is None:
         anchor = settings.anchor
 
@@ -848,7 +849,7 @@ def run(data_dir: Path, top_n: int | None = None, interval: float = 0.3,
     # 症状是「部位 2 没有主词条 CriticalChanceBase」这类莫名其妙的校验失败。
     mask = None if overlay.capture_excluded else overlay.screen_rect
     monitor = Monitor(data, chars.values(), win, layout=layout, top_n=top_n,
-                      debug_dir=debug_dir, mask_rect=mask)
+                      debug_dir=debug_dir, mask_rect=mask, page_gate=page_gate)
     worker = MonitorWorker(monitor, interval=interval, verbose=verbose)
     worker.report.connect(card.show_report)
     worker.status.connect(card.show_status)
@@ -884,6 +885,7 @@ def run(data_dir: Path, top_n: int | None = None, interval: float = 0.3,
     def remember() -> None:
         settings.top_n = monitor.top_n
         settings.click_through = overlay.click_through
+        settings.page_gate = monitor.page_gate
         save_settings(data_dir, settings)
 
     def apply_visible(visible: bool) -> None:
@@ -948,11 +950,20 @@ def run(data_dir: Path, top_n: int | None = None, interval: float = 0.3,
     worker.status.connect(show_status)
     worker.absent.connect(show_status)
 
+    def set_page_gate(on: bool) -> None:
+        monitor.page_gate = on
+        # 关掉门控后当前那帧可能是别的页面，清掉签名让它重新判一次。
+        monitor.reset()
+        remember()
+        if tray_icon is not None:
+            tray_icon.set_page_gate(on)
+
     if tray_icon is not None:
         tray_icon.toggle.connect(toggle_overlay)
         tray_icon.force.connect(worker.force_read)
         tray_icon.top_n_changed.connect(set_top_n)
         tray_icon.click_through_changed.connect(set_click_through)
+        tray_icon.page_gate_changed.connect(set_page_gate)
         tray_icon.reset_anchor.connect(reset_anchor)
         tray_icon.open_captures.connect(open_captures)
         tray_icon.quit.connect(app.quit)

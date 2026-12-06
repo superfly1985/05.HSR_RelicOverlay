@@ -28,7 +28,16 @@ from typing import Callable, Iterable, Sequence
 
 from .capture import WindowInfo, grab, is_foreground
 from .game_data import GameData
-from .locate import crop, frame_changed, frame_signature
+from .gate import (
+    CHANGE_MIN_FULL,
+    CHANGE_MIN_MOTION,
+    SAME_TOLERANCE_FULL,
+    SAME_TOLERANCE_MOTION,
+    in_relic_bag,
+    region_signatures,
+    signature_diff,
+)
+from .locate import crop, frame_signature
 from .models import CharacterScore, Relic, ScoreBreakdown
 from .parse import ParsedPanel
 from .recognize import read_panel
@@ -81,7 +90,7 @@ class Monitor:
         layout=None,
         *,
         top_n: int = 5,
-        change_threshold: float = 1.5,
+        change_threshold: float | None = None,
         debug_dir=None,
         max_debug_frames: int = 12,
         mask_rect=None,
@@ -91,13 +100,25 @@ class Monitor:
         on_pending: Callable[[], None] | None = None,
         on_settled: Callable[[], None] | None = None,
         drop_after: int = 3,
+        page_gate: bool = True,
     ) -> None:
         self.data = data
         self.chars = list(chars)
         self.win = win
         self.layout = layout
         self.top_n = top_n
-        self.change_threshold = change_threshold
+        # 签名有两种标度（见 gate.signature_diff），阈值必须跟着签名来源走：
+        # 配了 motion 区就用「显著变化面积占比」，退回整帧就用平均灰度差。
+        self._motion_mode = bool(layout is not None and layout.motion)
+        self.change_threshold = (
+            change_threshold if change_threshold is not None
+            else (CHANGE_MIN_MOTION if self._motion_mode else CHANGE_MIN_FULL)
+        )
+        # 「画面稳住了」的死区：文字区 ≤0.05% 算没动。比 change_threshold 更严，
+        # 因为它要回答的是「这 140ms 里有没有动画在跑」。
+        self.stable_tolerance = (
+            SAME_TOLERANCE_MOTION if self._motion_mode else SAME_TOLERANCE_FULL
+        )
         # 兜底掩膜：返回屏幕物理坐标 (left, top, w, h) 的回调。
         # 正常情况下浮层已经对截图 API 隐形（WDA_EXCLUDEFROMCAPTURE），根本不需要
         # 掩膜——那样反而会把卡片下面本来能读到的游戏文字涂掉。只有当亲和性设不上
@@ -131,6 +152,9 @@ class Monitor:
         self.present: bool | None = None
         self.fail_streak = 0
         self.unsettled = 0
+        # 页面门控：左上角「背包」图标不在就直接返回，一次 OCR 都不跑。
+        # 关掉它等于回到「靠识别失败来判断页面」的老行为，留作兜底开关。
+        self.page_gate = page_gate
         # 「画面变过、但这一件还没读过」。翻页太快被丢弃的帧全靠这个标记保住，
         # 否则下一轮帧差会说「没变化」而永远不读。
         self._dirty = False
@@ -164,13 +188,24 @@ class Monitor:
         return self.layout.crop_box(shape)
 
     def _signature(self, frame):
+        boxes = self._motion_boxes(frame)
+        if boxes:
+            return region_signatures(frame, boxes)
         return frame_signature(crop(frame, self._crop_box(frame)))
 
-    @staticmethod
-    def _same(a, b) -> bool:
-        """两帧签名是否完全一致。阈值取 0：这里问的是「一个字都没动」，
-        和「变化大到值得识别」是两个不同的问题，不能共用同一个阈值。"""
-        return not frame_changed(a, b, 0.0)
+    def _motion_boxes(self, frame) -> list[tuple[int, int, int, int]]:
+        if self.layout is None:
+            return []
+        return self.layout.motion_boxes(frame.shape)
+
+    def _diff(self, a, b) -> float:
+        """两组签名的最大平均灰度差。0 = 一个像素都没动。"""
+        return signature_diff(a, b)
+
+    def _same(self, a, b) -> bool:
+        """两帧签名是否算「没动」。容差取小死区而不是 0：文字区里图标列的悬停
+        高亮、锁图标的呼吸微光都在框外，真正落在框内的只有极小面积抖动。"""
+        return self._diff(a, b) <= self.stable_tolerance
 
     def _capture(self):
         frame = grab(self.win.to_rect())
@@ -230,7 +265,7 @@ class Monitor:
     def _poll_frame(self, frame, *, force: bool = False) -> RelicReport | None:
         """离线/回放路径：调用方给的帧视作「已经是稳定帧」，不等、不复核。"""
         cur = self._signature(frame)
-        if not force and not frame_changed(self._sig, cur, self.change_threshold):
+        if not force and self._diff(self._sig, cur) <= self.change_threshold:
             return None
         self._sig = cur
         self._dirty = False
@@ -271,6 +306,18 @@ class Monitor:
             return None
 
         first = self._capture()
+
+        # 页面门控：不在背包/遗器页就到此为止。这一步比「读一遍再失败」便宜两个
+        # 数量级（一次颜色统计 vs 一次 245ms 的 OCR），也是站在地图或战斗里时
+        # 日志不再刷屏「面板不在」的原因。
+        if not force and not self._in_page(first):
+            self.present = False
+            self.last_note = "不在背包/遗器页"
+            # 清掉签名：回到遗器页时哪怕这件和上次那件一模一样，也要重新读一遍。
+            self._sig = None
+            self._dirty = False
+            return None
+
         sig = self._signature(first)
         # 「画面变了」和「上次没读完」必须分开问。连点翻页时上一轮多半因为还在动
         # 被整份丢弃了，这一轮画面稳住、签名恰巧等于 `_sig`——只看帧差会判成
@@ -326,6 +373,13 @@ class Monitor:
         # 没读全：保持待读，下一轮再试；连败到 absent_after 由 present=False 兜底。
         self._dirty = self.fail_streak < self.absent_after
         return None
+
+    def _in_page(self, frame) -> bool:
+        """当前画面是不是「背包 - 遗器」页。没配门控区时一律放行。"""
+        if not self.page_gate or self.layout is None:
+            return True
+        box = self.layout.gate_box(frame.shape)
+        return in_relic_bag(frame, box)
 
     def _blank_mask(self, frame) -> None:
         """把浮层占的那块涂黑（只在亲和性没设上时才会挂上）。"""
