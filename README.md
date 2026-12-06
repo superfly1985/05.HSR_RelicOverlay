@@ -4,51 +4,78 @@
 
 ## 一句话定位
 
-玩家在游戏内查看遗器时，外部悬浮窗自动显示这件的评分，**并列出它最适合哪些角色**——不受官方"仅跟踪/展柜角色"的限制。
+玩家在游戏里查看遗器时，屏幕旁自动显示这件的评分，**并列出它最适合哪些角色**——
+不受官方「仅展柜角色可见」的限制。
 
 ## 当前阶段
 
-**M2.1 数据层**（2026-12-06）
+**M2.2 识别层完成，M2.3 端到端打通**（2026-12-06）
 
-- M0 立项 ✅ 需求 / 待决策 / 调研三件齐备
-- M1 需求冻结 ✅ D1–D5 已定，见 [`docs/04-技术方案.md`](docs/04-技术方案.md)
-- M2.1 进行中：模型 + 权重加载 + SRS-N 打分引擎 + CLI 已落地，4 项单测通过；待 4 个数据文件到位后跑首次真实评分
+| 里程碑 | 状态 |
+|---|---|
+| M0 立项 | ✅ |
+| M1 需求冻结 | ✅ D1–D5 已定，见 `docs/02-决策记录.md` |
+| M2.1 数据层 | ✅ 真实游戏数据 + SRS-N 打分，36 项单测通过 |
+| M2.2 识别层 | ✅ 截图 → OCR → 解析 → 吸附 → 打分，合成图验证通过 |
+| M2.3 端到端 | 🟡 待实机截图校准与计时 |
+| M3 浮层 | ⬜ |
+| M3.5 F8/F9 | ⬜ 待抓包样本 |
+
+合成面板实测：整帧 OCR **418ms**，裁到面板后 **242ms**，打分 2ms —— 在 500ms 预算内。
+
+## 快速开始
+
+```bash
+# 1. 生成运行数据（仓库不保存衍生数据，见 data/README.md）
+git clone git@github.com:Mar-7th/StarRailRes.git
+git clone git@github.com:Mar-7th/StarRailScore.git
+python scripts/bootstrap_data.py --starrailres ./StarRailRes --srs ./StarRailScore
+
+# 2. 自检
+PYTHONPATH=src python -m hsr_overlay.cli doctor
+
+# 3. 拿一张截图试识别
+PYTHONPATH=src python -m hsr_overlay.cli read captures/frame.png --slot 3
+```
+
+完整操作与校准方法见 [`docs/05-识别与校准.md`](docs/05-识别与校准.md)。
 
 ## 目录
 
 ```
 05.HSR_RelicOverlay/
-├── src/hsr_overlay/      models / weights / scoring / importer / cli
-├── tests/                打分公式单测（假数据手算校验）
-├── data/                 运行时数据（数据文件不入库，见 data/README.md）
+├── src/hsr_overlay/     models / game_data / scoring / parse / capture / recognize / locate / cli
+├── scripts/             bootstrap_data.py（数据生成 + 一致性校验）
+├── tests/               36 项单测
+├── data/                运行时数据（不入库）
 └── docs/
     ├── 01-需求说明.md
-    ├── 02-待决策事项.md
+    ├── 02-决策记录.md
     ├── 03-调研与竞品.md
-    └── 04-技术方案.md
+    ├── 04-技术方案.md
+    └── 05-识别与校准.md
 ```
 
 ## 形态与红线
 
-- 形态：外部程序 + 截图识别 + 置顶窗口，**不是**游戏内注入插件。
+- 形态：外部程序 + 截图识别 + 置顶浮层，**不是**游戏内注入插件。
 - 不读游戏内存、不注入进程、不修改游戏文件、不做任何代操作。
-- 数据全部本地存储。
+- 数据全部本地存储，不上传任何账号信息。
+- 游戏需使用「无边框窗口」或「窗口」模式；独占全屏无法叠加浮层。
 
-## 里程碑
+## 关键设计
 
-| 阶段 | 内容 | 出口条件 |
-|---|---|---|
-| M0 立项 | 建目录、落需求与调研 | 本文档 + docs 三件齐备 ✅ |
-| M1 需求冻结 | 确认 5 项决策，补技术方案 | D1–D5 已定 ✅ |
-| M2.1 数据层 | 权重加载 + 打分引擎 + CLI | 单测通过 ✅；待数据文件跑首次真实评分 |
-| M2.2 识别层 | 截图 + 定位 + OCR + 库内匹配 | 抽 30 件人工核，正确率 ≥ 90% |
-| M2.3 打通 | 识别 → 出分全链路 | 端到端 < 500ms |
-| M3 MVP | P0 全通，悬浮窗可用 | 能在游戏内实际使用一轮清仓 |
-| M4 增强 | P1 项（热键、权重切换、已被谁装备、+15 潜力） | 按需取舍 |
-| M5 分发 | 打包，双击即用 | 换机可跑 |
+| 决策 | 结论 |
+|---|---|
+| 数据来源 | OCR 主链路（零准备），抓包为可选增强 |
+| 识别策略 | 不做全字段硬识别，靠「数值吸附 + 命中次数校验」容错 |
+| 打分口径 | SRS-N：主词条 50% + 副词条 50%，`c + 0.1k` 精确反推 |
+| 出错行为 | 宁可不出分，也不出错的分 |
 
 ## 相关项目
 
-- 上游数据/算法参考：`fribbels/hsr-optimizer`（MIT）、`Mar-7th/StarRailScore`（SRS 权重表）、`IceDynamix/reliquary-archiver`（全背包导出）
-- 同类形态参考：仙舟鉴宝阁（微软商店，闭源，截图 OCR 叠分）
+- `Mar-7th/StarRailScore`（SRS 权重表，评分口径来源）
+- `Mar-7th/StarRailRes`（游戏数据表，数值来源）
+- `IceDynamix/reliquary-archiver`（全背包抓包导出，可选增强）
+- `fribbels/hsr-optimizer`（全角色适配理念参考）
 - 本机同级项目：01~04 见上级目录

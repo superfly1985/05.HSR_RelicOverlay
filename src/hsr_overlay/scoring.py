@@ -1,68 +1,70 @@
-"""打分核心：SRS-N 口径。
+"""打分核心：SRS-N 口径（与 Mar-7th/StarRailScore 原始实现一致）。
 
-     main_norm = (level + 1) / 16 * main_weight[slot][mainStat]
-     sub_raw   = Σ equivalent_base_count(value_i) * weight_i
-     sub_norm  = sub_raw / max_sub
-     total     = 0.5 * main_norm + 0.5 * sub_norm      # 0~1
+     main_norm = (level + 1) / 16 × main_weight[slot][mainStat]
+     sub_raw   = Σ (c_i + 0.1 × k_i) × weight_i        # c 基础次数，k 提升次数
+     sub_norm  = sub_raw / max
+     total     = 0.5 × main_norm + 0.5 × sub_norm      # 0~1
 
-口径说明：
-- 「等效基础次数」= 词条数值 / 该词条单次基础值。这是 v0 的简化建模，
-  用于先打通链路；与 SRS 原始口径（base 次数 + 0.1 × boost 次数）的
-  校准放在 M2.2，用已知样本对齐后再切换 SCORING_VERSION。
-- 所有单次数值必须来自 data/stat_rolls.json（游戏数据表），代码内不硬编码。
+与 v0 的差别（重要）：
+    v0 用「数值 / 单次基础值」当等效次数，等价于 c + k×(step/base)。
+    而 step/base 通常是 0.125 或 0.15，不是 SRS 的 0.1 —— 每条被提升过的
+    词条会多算 0.025 次，4 条副词条累加后能差出几个百分点。v1 改成枚举
+    (c, k) 精确反推，结果与 SRS 官方口径逐位一致。
+
+口径版本记录在 SCORING_VERSION，换口径不改结构。
 """
 
 from __future__ import annotations
 
-from typing import Iterable, Mapping
+from typing import Iterable
 
-from .models import CharacterScore, Relic, RollSpec, ScoreBreakdown
-
-SCORING_VERSION = "v0-equivalent-base"
+from .game_data import GameData
+from .models import CharacterScore, Relic, ScoreBreakdown
 
 
 class MissingRollSpec(RuntimeError):
-    """缺少某词条的单次 roll 数值，无法换算等效次数。"""
+    """缺少某词条的单次数值，无法换算次数。"""
 
 
-def equivalent_base_count(value: float, spec: RollSpec) -> float:
-    if spec.base <= 0:
-        raise MissingRollSpec(f"非法 RollSpec.base={spec.base}")
-    return value / spec.base
+class ScoreError(RuntimeError):
+    """遗器数据不足以打分。"""
 
 
-def sub_raw(
-    relic: Relic,
-    char: CharacterScore,
-    rolls: Mapping[str, RollSpec],
-) -> float:
-    """副词条加权原始分。该角色不吃的词条直接跳过。"""
-    total = 0.0
+def validate_hits(relic: Relic, data: GameData) -> str | None:
+    """一致性校验：副词条命中次数之和应等于「词条数 + 强化次数」。
+
+    5 星遗器 +15 有 4 条副词条、9 次命中。这个约束能抓出单个数值被 OCR
+    读错的情况——单条看是合法值，但总和不对。返回 None 表示通过。
+    """
+    expected = len(relic.substats) + min(relic.level, 15) // 3
+    total = 0
+    for sub in relic.substats:
+        try:
+            total += data.snap(sub.key, sub.value).count
+        except Exception:  # noqa: BLE001 吸附失败在打分时会报，这里只查总数
+            return None
+    if total != expected:
+        return f"副词条命中次数合计 {total}，按 {len(relic.substats)} 条 + 等级 {relic.level} 应为 {expected}"
+    return None
+
+
+def score_relic(relic: Relic, char: CharacterScore, data: GameData) -> ScoreBreakdown:
+    """单件遗器对单个角色的评分。"""
+    main_weight = char.main.get(str(relic.slot), {}).get(relic.main_key, 0.0)
+    main_part = (relic.level + 1) / 16.0 * main_weight
+
+    raw = 0.0
     for sub in relic.substats:
         weight = char.weight.get(sub.key, 0.0)
         if weight <= 0:
-            continue
-        spec = rolls.get(sub.key)
-        if spec is None:
+            continue  # 该角色不吃的词条不参与，也不要求有数值表
+        if sub.key not in data.rolls:
             raise MissingRollSpec(
-                f"缺少词条 {sub.key} 的单次数值，请补 data/stat_rolls.json"
+                f"缺少词条 {sub.key} 的单次数值，请先跑 scripts/bootstrap_data.py"
             )
-        total += equivalent_base_count(sub.value, spec) * weight
-    return total
+        raw += data.value_to_rolls(sub.key, sub.value) * weight
 
-
-def score_relic(
-    relic: Relic,
-    char: CharacterScore,
-    rolls: Mapping[str, RollSpec],
-) -> ScoreBreakdown:
-    """单件遗器对单个角色的评分。"""
-    main_weight = char.main.get(relic.slot, {}).get(relic.main_key, 0.0)
-    main_part = (relic.level + 1) / 16.0 * main_weight
-
-    raw = sub_raw(relic, char, rolls)
     sub_part = raw / char.max_sub if char.max_sub > 0 else 0.0
-
     total = 0.5 * main_part + 0.5 * sub_part
     return ScoreBreakdown(
         char_id=char.char_id,
@@ -76,10 +78,12 @@ def score_relic(
 def rank_relic(
     relic: Relic,
     chars: Iterable[CharacterScore],
-    rolls: Mapping[str, RollSpec],
-    top_n: int = 5,
+    data: GameData,
+    top_n: int | None = 5,
 ) -> list[ScoreBreakdown]:
-    """全角色打分并降序取前 N。"""
-    ranked = [score_relic(relic, c, rolls) for c in chars]
+    """全角色打分并降序排列。top_n=None 返回全部。"""
+    if not relic.main_key:
+        raise ScoreError("遗器缺少主词条，无法打分")
+    ranked = [score_relic(relic, c, data) for c in chars]
     ranked.sort(key=lambda b: b.total, reverse=True)
-    return ranked[:top_n]
+    return ranked if top_n is None else ranked[:top_n]

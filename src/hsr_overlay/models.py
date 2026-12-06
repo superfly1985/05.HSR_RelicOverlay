@@ -55,10 +55,26 @@ class CharacterScore:
 
 @dataclass(frozen=True, slots=True)
 class RollSpec:
-    """单个副词条的单次 roll 数值规格。必须来自游戏数据表。"""
+    """单个副词条的单次 roll 数值规格。必须来自游戏数据表。
+
+    一条副词条的数值 = base × c + step × k
+        c 为基础次数（即命中次数）
+        k 为提升次数，每次命中最多取 max_steps 个 step（游戏数据表里的 StepNum）
+    所以 k 的上限是 c × max_steps，不是 c。
+    """
 
     base: float
     step: float
+    max_hits: int = 5  # 单条副词条最多命中次数
+    max_steps: int = 2  # 每次命中最多几个 step（StepNum）
+
+
+@dataclass(frozen=True, slots=True)
+class AffixInfo:
+    """词条的显示信息，用于把 OCR 读到的中文名反查成词条键。"""
+
+    name: str
+    percent: bool
 
 
 @dataclass(frozen=True, slots=True)

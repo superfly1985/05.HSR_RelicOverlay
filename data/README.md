@@ -1,26 +1,61 @@
 # data/
 
-运行时数据。除本文件外，数据文件均不入库（体量大、随版本变化）。
+运行时数据。**除本文件外全部不入库**——不是嫌大，是许可原因。
 
-| 文件 | 内容 | 来源 | 状态 |
-|---|---|---|---|
-| `srs_score.json` | 全角色权重 + max，结构 `{charId: {main, weight, max}}` | Mar-7th/StarRailScore | 结构已核实，待落地文件 |
-| `stat_rolls.json` | 副词条单次数值 `{statKey: {base, step}}` | 游戏数据表 `RelicSubAffixConfig` | **待生成** |
-| `characters.json` | 角色 ID → 名字 `{charId: "名字"}` | 游戏数据表 / StarRailRes | **待生成** |
-| `relic_library.json` | 全背包遗器 | reliquary-archiver 抓包导出 | **待提供样本** |
-| `field_map.json` | 可选：覆盖 `importer.DEFAULT_FIELD_MAP` 的字段候选键 | 手写 | 待 V2 核对字段后决定是否需要 |
+## 为什么不入库
+
+| 上游 | 许可 | 结论 |
+|---|---|---|
+| `Mar-7th/StarRailRes` | AGPL-3.0 | 衍生数据若入库，会把本仓库的许可状态一起拖进 AGPL |
+| `Mar-7th/StarRailScore` | 无许可证声明（默认保留所有权利） | 不宜原样分发 |
+
+所以仓库只保存**生成脚本**与校验逻辑，数据在你本机生成。
+
+## 生成方式
+
+```bash
+git clone git@github.com:Mar-7th/StarRailRes.git
+git clone git@github.com:Mar-7th/StarRailScore.git
+
+python scripts/bootstrap_data.py --starrailres ./StarRailRes --srs ./StarRailScore
+```
+
+脚本会做一致性校验：SRS 用到的每个词条键、每个角色 ID 都必须在游戏数据里找得到，
+缺一个就报错退出，**不产生「部分可用」的数据**。
+
+> GitHub 直连（HTTPS/raw）在国内不通，SSH 通道可用，所以用 `git clone` 而不是 `curl`。
+
+## 文件清单
+
+| 文件 | 内容 | 来源 |
+|---|---|---|
+| `srs_score.json` | `{charId: {main, weight, max}}` 全角色权重 | StarRailScore `score.json` |
+| `stat_rolls.json` | `{prop: {base, step, max_hits, max_steps}}` | StarRailRes `relic_sub_affixes.json` |
+| `main_affixes.json` | `{slot: {prop: {base, step}}}` | StarRailRes `relic_main_affixes.json` |
+| `characters.json` | `{charId: "中文名"}` | StarRailRes `characters.json` |
+| `affix_names.json` | `{prop: {name, percent}}`，OCR 反查用 | StarRailRes `properties.json` |
+| `relic_sets.json` | `{setId: "套装名"}` | StarRailRes `relic_sets.json` |
+| `meta.json` | 生成溯源：上游 commit、各表条目数 | 生成时写入 |
+| `layout.json` | 可选：面板裁剪比例（手工校准生成） | [`05-识别与校准.md`](../docs/05-识别与校准.md) |
+| `relic_library.json` | 可选：抓包导出的全背包遗器 | reliquary-archiver |
 
 ## 硬性约束
 
 **任何属性数值都必须来自数据表，禁止在代码或文档里手写估值。**
 
-原因：副词条单次数值差 0.1，乘以 6 次 roll 再归一化，最终百分比可能偏几个点，
-而玩家用这个数字决定"留还是分"。错的数据比没有数据更糟。
+原因：副词条单次数值差 0.1，乘 6 次 roll 再归一化，最终百分比可能偏几个点，
+而玩家用这个数字决定「留还是分」。错的数据比没有数据更糟。
 
-## 生成顺序建议
+已用游戏内公认值反向校验：
 
-1. 先落 `srs_score.json`（结构已知，直接下载）
-2. 从游戏数据表生成 `stat_rolls.json` 与 `characters.json`
-3. 你抓一次包，产出 `relic_library.json`
-4. 跑 `hsr-overlay doctor` 确认四项齐全
-5. 跑 `hsr-overlay rank <relics.json>` 看首次真实输出
+| 校验点 | 期望 | 来源 |
+|---|---|---|
+| 5 星头部 +15 生命 | 705.6 | 游戏内显示 |
+| 5 星躯干 +15 暴击率 | 32.4% | 游戏内显示 |
+| 5 星脚部 +15 速度 | 25.032 | 游戏内显示 |
+| 单次命中最值 暴击率 / 暴击伤害 | 3.24% / 6.48% | 社区通行表 |
+
+## 刷新时机
+
+游戏版本更新后重新跑一次 `bootstrap_data.py` 即可；`meta.json` 会记录新的上游 commit，
+方便回溯「某个分数是哪版权重算出来的」。

@@ -1,0 +1,179 @@
+"""解析层测试：OCR 文本行 -> 遗器对象。
+
+不依赖 OCR 引擎，用人工构造的文本行验证：部位/等级识别、主副词条切分、
+百分比与固定值的同名歧义、跨面板干扰行的筛选、套装名模糊匹配。
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from hsr_overlay.game_data import GameData
+from hsr_overlay.models import AffixInfo, RollSpec
+from hsr_overlay.parse import OcrLine, build_relic, find_level, find_slot, normalize
+
+DATA = GameData(
+    rolls={
+        "CriticalChanceBase": RollSpec(0.02592, 0.00324),
+        "CriticalDamageBase": RollSpec(0.05184, 0.00648),
+        "HPAddedRatio": RollSpec(0.03456, 0.00432),
+        "HPDelta": RollSpec(33.87, 4.23376),
+        "AttackDelta": RollSpec(16.935, 2.11688),
+        "SpeedDelta": RollSpec(2.0, 0.3),
+    },
+    main_affixes={
+        "3": {
+            "CriticalChanceBase": {"base": 0.05184, "step": 0.018144},
+            "CriticalDamageBase": {"base": 0.10368, "step": 0.036288},
+            "HPAddedRatio": {"base": 0.06912, "step": 0.024192},
+        },
+        "4": {"SpeedDelta": {"base": 4.032, "step": 1.4}},
+    },
+    affix_names={
+        "CriticalChanceBase": AffixInfo("暴击率", True),
+        "CriticalDamageBase": AffixInfo("暴击伤害", True),
+        "HPAddedRatio": AffixInfo("生命值", True),
+        "HPDelta": AffixInfo("生命值", False),
+        "AttackDelta": AffixInfo("攻击力", False),
+        "SpeedDelta": AffixInfo("速度", False),
+    },
+    characters={"1001": "测试角色"},
+    relic_sets={"101": "沉眠之地", "102": "幽锁系囚"},
+)
+
+
+def line(text: str, x=0.10, y=0.10, h=0.02) -> OcrLine:
+    return OcrLine(text=text, x=x, y=y, w=0.15, h=h)
+
+
+def panel_lines() -> list[OcrLine]:
+    return [
+        line("躯干", y=0.03),
+        line("沉眠之地", y=0.06),
+        line("等级 +15", y=0.09),
+        line("暴击率 32.4%", y=0.12, h=0.05),  # 主词条：字号最大
+        line("暴击伤害 25.9%", y=0.20),
+        line("生命值 4.3%", y=0.23),
+        line("速度 2.0", y=0.26),
+        line("攻击力 33.9", y=0.29),
+    ]
+
+
+def test_normalize_handles_fullwidth():
+    assert normalize("暴击率　3.2％") == "暴击率3.2%"
+    assert normalize("＋15") == "+15"
+
+
+def test_find_slot_and_level():
+    lines = panel_lines()
+    assert find_slot(lines) == "3"
+    assert find_level(lines) == 15
+
+
+def test_build_relic_full_panel():
+    panel = build_relic(panel_lines(), DATA)
+    assert panel.relic is not None
+    relic = panel.relic
+    assert relic.slot == "3"
+    assert relic.level == 15
+    assert relic.main_key == "CriticalChanceBase"
+    assert relic.main_value == pytest.approx(0.324)
+    assert panel.set_name == "沉眠之地"
+    assert {s.key for s in relic.substats} == {
+        "CriticalDamageBase",
+        "HPAddedRatio",
+        "SpeedDelta",
+        "AttackDelta",
+    }
+
+
+def test_percent_and_flat_share_display_name():
+    """「生命值 4.3%」是百分比词条，「生命值 105.9」是固定值词条。"""
+    base = [line("躯干", y=0.03), line("+15", y=0.06), line("暴击率 32.4%", y=0.09, h=0.05)]
+    pct = build_relic(base + [line("生命值 4.3%", y=0.2)], DATA)
+    flat = build_relic(base + [line("生命值 105.9", y=0.2)], DATA)
+    assert pct.subs[0].prop == "HPAddedRatio"
+    assert flat.subs[0].prop == "HPDelta"
+
+
+def test_decoy_lines_on_other_panel_ignored():
+    """屏幕另一侧的角色面板也有「攻击力 xxx」，不能混进来。"""
+    lines = panel_lines() + [
+        line("攻击力 1234", x=0.80, y=0.30),
+        line("速度 134", x=0.80, y=0.33),
+    ]
+    panel = build_relic(lines, DATA)
+    assert panel.relic is not None
+    assert len(panel.relic.substats) == 4
+    assert all(s.value < 200 for s in panel.relic.substats if s.key == "AttackDelta")
+
+
+def test_missing_slot_returns_warning_not_guess():
+    panel = build_relic([line("暴击率 32.4%", h=0.05), line("速度 2.0", y=0.2)], DATA)
+    assert panel.relic is None
+    assert any("部位" in w for w in panel.warnings)
+
+
+def test_main_value_mismatch_rejected():
+    """主词条数值与等级不符（读错了等级或词条），应拒绝而不是硬算。"""
+    panel = build_relic(
+        [line("躯干"), line("等级 +12"), line("暴击率 32.4%", h=0.05)], DATA
+    )
+    assert panel.relic is None
+    assert any("主词条" in w for w in panel.warnings)
+
+
+def test_set_name_fuzzy_match():
+    lines = [line("沉眼之地", y=0.06)] + panel_lines()[2:]
+    panel = build_relic(lines, DATA)
+    assert panel.set_name == "沉眠之地"
+
+
+def test_slot_override_wins():
+    """界面已知部位时（比如从背包部位标签进入），以传入值为准。"""
+    lines = [line("等级 +15", y=0.03), line("暴击率 32.4%", y=0.09, h=0.05),
+             line("速度 2.0", y=0.2)]
+    panel = build_relic(lines, DATA, slot="3")
+    assert panel.relic is not None and panel.relic.slot == "3"
+
+
+def test_level_without_plus_sign():
+    assert find_level([line("等级 15")]) == 15
+    assert find_level([line("15/15")]) == 15
+
+
+def test_fragments_merged_into_one_line():
+    """OCR 常把「暴击率 32.4%」拆成两个框，合并后主词条才能认出来。"""
+    lines = [
+        line("躯干", y=0.03),
+        line("等级 +15", y=0.09),
+        line("暴击率", x=0.10, y=0.12, h=0.05),
+        line("32.4%", x=0.20, y=0.121, h=0.048),
+        line("速度 2.6", y=0.20),
+    ]
+    panel = build_relic(lines, DATA)
+    assert panel.relic is not None
+    assert panel.relic.main_key == "CriticalChanceBase"
+    assert panel.relic.main_value == pytest.approx(0.324)
+
+
+def test_far_apart_fragments_not_merged():
+    """同一行但水平距离很远（左右两个面板）不能合并。"""
+    lines = [
+        line("暴击率", x=0.05, y=0.12, h=0.05),
+        line("32.4%", x=0.85, y=0.121, h=0.048),
+    ]
+    panel = build_relic(lines, DATA)
+    assert panel.relic is None  # 没有拼成完整主词条
+
+
+def test_subs_keep_screen_order():
+    panel = build_relic(panel_lines(), DATA)
+    assert panel.relic is not None
+    names = [s.prop for s in panel.subs]
+    assert names == [
+        "CriticalDamageBase",
+        "HPAddedRatio",
+        "SpeedDelta",
+        "AttackDelta",
+    ]

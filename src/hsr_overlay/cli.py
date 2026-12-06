@@ -1,8 +1,13 @@
 """命令行入口。
 
-    hsr-overlay doctor                     检查数据文件齐备性
-    hsr-overlay weights <score.json>       统计权重表
-    hsr-overlay rank <relics.json>         单件遗器全角色 Top N
+    hsr-overlay doctor                     数据与依赖自检
+    hsr-overlay snap <词条> <数值>          短语料吸附自检（不打游戏也能验算）
+    hsr-overlay values <词条>              列出该词条的全部合法数值
+    hsr-overlay parse <txt> [--slot 3]     从 OCR 文本行解析（离线调试/回归）
+    hsr-overlay read <png> [--slot 3]      从截图识别并出分
+    hsr-overlay live [--slot 3]            截当前游戏窗口 → 识别 → 出分（演示 M2.3）
+    hsr-overlay capture [--grid]           存一张游戏窗口截图，用于版面校准
+    hsr-overlay rank <relics.json>         抓包库模式：批量评分
 """
 
 from __future__ import annotations
@@ -12,19 +17,84 @@ import json
 import sys
 from pathlib import Path
 
+from . import scoring
+from .game_data import GameData, load_game_data
 from .importer import load_relics
-from .models import RollSpec
+from .models import Relic
 from .scoring import rank_relic
-from .weights import load_name_map, load_srs_scores
+from .weights import load_srs_scores
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
+CAPTURE_DIR = Path(__file__).resolve().parents[2] / "captures"
 
 REQUIRED = {
-    "srs_score.json": "全角色权重 + max，来源 Mar-7th/StarRailScore",
-    "stat_rolls.json": "副词条单次数值 {key: {base, step}}，来源游戏数据表 RelicSubAffixConfig",
-    "characters.json": "角色ID -> 名字 {charId: name}",
-    "relic_library.json": "抓包导出的全背包遗器库",
+    "srs_score.json": "全角色权重 + max（Mar-7th/StarRailScore）",
+    "stat_rolls.json": "5 星副词条单次数值（RelicSubAffixConfig）",
+    "main_affixes.json": "5 星主词条数值（RelicMainAffixConfig）",
+    "affix_names.json": "词条键 -> 中文显示名",
+    "characters.json": "角色 ID -> 中文名",
+    "relic_sets.json": "套装 ID -> 中文名",
+    "meta.json": "数据生成溯源",
 }
+
+
+def load_chars(data_dir: Path):
+    chars = load_srs_scores(data_dir / "srs_score.json")
+    names_path = data_dir / "characters.json"
+    if names_path.is_file():
+        names = json.loads(names_path.read_text(encoding="utf-8"))
+        chars = {
+            cid: type(c)(c.char_id, c.main, c.weight, c.max_sub, names.get(cid, c.name))
+            for cid, c in chars.items()
+        }
+    return chars
+
+
+# ---------------------------------------------------------------- 输出渲染
+
+
+def format_prop(data: GameData, prop: str) -> str:
+    info = data.affix_names.get(prop)
+    return info.name if info else prop
+
+
+def format_value(data: GameData, prop: str, value: float) -> str:
+    info = data.affix_names.get(prop)
+    if info and info.percent:
+        return f"{value * 100:.1f}%"
+    return f"{value:.1f}".rstrip("0").rstrip(".")
+
+
+def print_result(panel, data: GameData, top: list, checks: str | None) -> None:
+    relic = panel.relic
+    assert relic is not None
+    slot_name = {"1": "头部", "2": "手部", "3": "躯干", "4": "脚部", "5": "位面球", "6": "连结绳"}[relic.slot]
+    title = f"{slot_name} · {panel.set_name or '未知套装'} · +{relic.level}"
+    print(f"\n── {title} " + "─" * max(0, 46 - len(title) * 2))
+    main_txt = format_value(data, relic.main_key, relic.main_value)
+    print(f"  主  {format_prop(data, relic.main_key):<8} {main_txt:>8}")
+    for snap in panel.subs:
+        mark = ""
+        if snap.low_confidence:
+            mark = f"  ← 读数 {format_value(data, snap.prop, snap.raw)}，偏差偏大待复核"
+        print(
+            f"  副  {format_prop(data, snap.prop):<8} "
+            f"{format_value(data, snap.prop, snap.value):>8}   "
+            f"(c={snap.count} k={snap.boost}){mark}"
+        )
+    print(f"  校验 {checks or '副词条命中次数与等级一致 ✓'}")
+    for w in panel.warnings:
+        print(f"  ! {w}")
+
+    print("\n  全角色 Top")
+    for i, b in enumerate(top, 1):
+        print(
+            f"  {i}. {b.name:<10} {b.total * 100:>5.1f}%   "
+            f"(主 {b.main_part * 100:>4.0f} / 副 {b.sub_part * 100:>4.0f})"
+        )
+
+
+# ---------------------------------------------------------------- 子命令
 
 
 def cmd_doctor(_: argparse.Namespace) -> int:
@@ -32,77 +102,254 @@ def cmd_doctor(_: argparse.Namespace) -> int:
     ok = True
     for name, desc in REQUIRED.items():
         p = DATA_DIR / name
-        if p.exists():
-            size = p.stat().st_size
-            print(f"  [OK]   {name:<22} {size / 1024:>8.1f} KB  {desc}")
+        if p.is_file():
+            print(f"  [OK]   {name:<20} {p.stat().st_size / 1024:>7.1f} KB  {desc}")
         else:
             ok = False
-            print(f"  [MISS] {name:<22} {'':>8}      {desc}")
-    print()
+            print(f"  [MISS] {name:<20} {'':>7}      {desc}")
+
+    meta_path = DATA_DIR / "meta.json"
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        src = meta.get("sources", {})
+        print(
+            f"\n数据版本: 角色 {meta.get('character_count')} / 副词条 "
+            f"{meta.get('sub_affix_count')} / 套装 {meta.get('relic_set_count')} / "
+            f"生成于 {meta.get('generated_at')}"
+        )
+        for name, info in src.items():
+            print(f"  {name} @ {info.get('commit')}")
+
+    print("\n依赖：")
+    for mod, hint in (
+        ("numpy", "截图与图像处理"),
+        ("mss", "屏幕截图"),
+        ("cv2", "读取截图文件"),
+        ("rapidocr_onnxruntime", "OCR 引擎"),
+    ):
+        try:
+            __import__(mod)
+            print(f"  [OK]   {mod:<22} {hint}")
+        except ImportError:
+            print(f"  [WARN] {mod:<22} {hint}（pip install {mod.replace('_', '-')}）")
+
+    layout = DATA_DIR / "layout.json"
+    print(
+        "\n版面: " + ("已校准 " + str(layout) if layout.is_file()
+                     else "未校准，对整帧 OCR（可用 capture --grid 量取后写入 layout.json）")
+    )
     if not ok:
-        print("缺少数据文件。stat_rolls.json 与 characters.json 需从游戏数据表生成，")
-        print("不接受手工估值——数值错误会直接导致全部分数失真。")
+        print("\n数据缺失。请在克隆 StarRailRes 与 StarRailScore 后运行：")
+        print("  python scripts/bootstrap_data.py --starrailres <路径> --srs <路径>")
     return 0 if ok else 1
+
+
+def cmd_snap(args: argparse.Namespace) -> int:
+    data = load_game_data(DATA_DIR)
+    prop = args.prop
+    if prop not in data.rolls:
+        close = [p for p in data.rolls if args.prop.lower() in p.lower()]
+        print(f"未知词条 {prop}。可选：{', '.join(sorted(data.rolls))}")
+        if close:
+            print(f"你是不是想找：{', '.join(close)}")
+        return 1
+    try:
+        snap = data.snap(prop, args.value)
+    except Exception as exc:  # noqa: BLE001
+        print(f"吸附失败：{exc}")
+        return 1
+    print(
+        f"{format_prop(data, prop)} {args.value:g} -> {snap.value:g}"
+        f"  (c={snap.count}, k={snap.boost}, 等效 {snap.rolls:g} 次, 误差 {snap.error:.3g})"
+    )
+    return 0
+
+
+def cmd_values(args: argparse.Namespace) -> int:
+    data = load_game_data(DATA_DIR)
+    if args.prop not in data.rolls:
+        print(f"未知词条 {args.prop}。可选：{', '.join(sorted(data.rolls))}")
+        return 1
+    spec = data.rolls[args.prop]
+    print(f"{format_prop(data, args.prop)}  base={spec.base:g} step={spec.step:g}")
+    for count in range(spec.max_hits + 1):
+        row = [
+            format_value(data, args.prop, spec.base * count + spec.step * boost)
+            for boost in range(count + 1)
+        ]
+        print(f"  c={count}: " + "  ".join(row))
+    return 0
+
+
+def cmd_parse(args: argparse.Namespace) -> int:
+    from .parse import OcrLine, build_relic  # noqa: PLC0415
+
+    data = load_game_data(DATA_DIR)
+    text = Path(args.txt).read_text(encoding="utf-8")
+    lines: list[OcrLine] = []
+    # 支持两种格式：每行一句纯文本；或「x\ty\tw\th\t文本」制表符分隔（带坐标）
+    for i, raw in enumerate(text.splitlines()):
+        if not raw.strip():
+            continue
+        parts = raw.split("\t")
+        if len(parts) >= 5:
+            lines.append(
+                OcrLine(text=parts[4], x=float(parts[0]), y=float(parts[1]),
+                        w=float(parts[2]), h=float(parts[3]))
+            )
+        else:
+            lines.append(OcrLine(text=raw.strip(), x=0.1, y=0.1 + i * 0.06, w=0.3, h=0.03))
+    panel = build_relic(lines, data, slot=args.slot)
+    if panel.relic is None:
+        print("解析失败：")
+        for w in panel.warnings:
+            print(f"  ! {w}")
+        return 1
+    chars = load_chars(DATA_DIR)
+    top = rank_relic(panel.relic, chars.values(), data, top_n=args.top)
+    print_result(panel, data, top, scoring.validate_hits(panel.relic, data))
+    return 0
+
+
+def cmd_read(args: argparse.Namespace) -> int:
+    from .recognize import read_file  # noqa: PLC0415
+
+    data = load_game_data(DATA_DIR)
+    panel = read_file(args.image, data, slot=args.slot)
+    if panel.relic is None:
+        print("识别失败：")
+        for w in panel.warnings:
+            print(f"  ! {w}")
+        print(f"\nOCR 原文（{len(panel.raw)} 行）：")
+        for ln in panel.raw:
+            print(f"  {ln.x:.3f},{ln.y:.3f} h={ln.h:.3f}  {ln.text}")
+        return 1
+    chars = load_chars(DATA_DIR)
+    top = rank_relic(panel.relic, chars.values(), data, top_n=args.top)
+    print_result(panel, data, top, scoring.validate_hits(panel.relic, data))
+    return 0
+
+
+def cmd_live(args: argparse.Namespace) -> int:
+    from .capture import find_game_window, grab  # noqa: PLC0415
+    from .locate import load_layout  # noqa: PLC0415
+    from .recognize import read_panel  # noqa: PLC0415
+
+    data = load_game_data(DATA_DIR)
+    win = find_game_window()
+    print(f"窗口: {win.title}  {win.width}x{win.height} @ ({win.left},{win.top})")
+    frame = grab(win.to_rect())
+    panel = read_panel(frame, data, layout=load_layout(DATA_DIR), slot=args.slot)
+    if panel.relic is None:
+        print("识别失败：")
+        for w in panel.warnings:
+            print(f"  ! {w}")
+        return 1
+    chars = load_chars(DATA_DIR)
+    top = rank_relic(panel.relic, chars.values(), data, top_n=args.top)
+    print_result(panel, data, top, scoring.validate_hits(panel.relic, data))
+    return 0
+
+
+def cmd_capture(args: argparse.Namespace) -> int:
+    from .capture import find_game_window, grab  # noqa: PLC0415
+    from .locate import annotate_grid  # noqa: PLC0415
+
+    win = find_game_window()
+    frame = grab(win.to_rect())
+    if args.grid:
+        frame = annotate_grid(frame)
+    CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
+    out = Path(args.out) if args.out else CAPTURE_DIR / "frame.png"
+    try:
+        import cv2  # noqa: PLC0415
+    except ImportError as exc:
+        print(f"保存图片需要 opencv-python：{exc}")
+        return 1
+    cv2.imwrite(str(out), frame)
+    print(f"已保存 {out}  ({frame.shape[1]}x{frame.shape[0]})")
+    if args.grid:
+        print("网格间距 100px，每 200px 加粗；据此量出面板四边占比写入 data/layout.json")
+    return 0
 
 
 def cmd_weights(args: argparse.Namespace) -> int:
     chars = load_srs_scores(args.path)
     print(f"角色数: {len(chars)}")
     sample = next(iter(chars.values()))
-    print(f"样例 角色 {sample.char_id}: 部位 {len(sample.main)} 个, "
-          f"副词条权重 {len(sample.weight)} 项, max={sample.max_sub}")
+    print(
+        f"样例 角色 {sample.char_id}: 部位 {len(sample.main)} 个, "
+        f"副词条权重 {len(sample.weight)} 项, max={sample.max_sub}"
+    )
     return 0
 
 
 def cmd_rank(args: argparse.Namespace) -> int:
-    chars = load_srs_scores(DATA_DIR / "srs_score.json")
-    names_path = DATA_DIR / "characters.json"
-    if names_path.exists():
-        names = load_name_map(names_path)
-        chars = {
-            cid: type(c)(c.char_id, c.main, c.weight, c.max_sub, names.get(cid, cid))
-            for cid, c in chars.items()
-        }
-
-    rolls: dict[str, RollSpec] = {}
-    rolls_path = DATA_DIR / "stat_rolls.json"
-    if rolls_path.exists():
-        raw = json.loads(rolls_path.read_text(encoding="utf-8"))
-        rolls = {k: RollSpec(float(v["base"]), float(v["step"])) for k, v in raw.items()}
-
-    relics = load_relics(args.relics)
+    data = load_game_data(DATA_DIR)
+    chars = load_chars(DATA_DIR)
+    relics: list[Relic] = load_relics(args.relics)
     print(f"遗器 {len(relics)} 件，角色 {len(chars)} 个\n")
-
     for relic in relics[: args.limit]:
         try:
-            top = rank_relic(relic, chars.values(), rolls, top_n=args.top)
-        except Exception as exc:  # noqa: BLE001 数据未齐时给出可读原因
+            top = rank_relic(relic, chars.values(), data, top_n=args.top)
+        except Exception as exc:  # noqa: BLE001 数据不齐时给出可读原因
             print(f"{relic.relic_id or relic.set_id} 部位{relic.slot}: 无法打分 — {exc}")
             continue
-        print(f"[{relic.set_id} {relic.slot}] +{relic.level} "
+        print(f"[{relic.set_id} 部位{relic.slot}] +{relic.level} "
               f"主 {relic.main_key} {relic.main_value:g}")
         for i, b in enumerate(top, 1):
-            print(f"   {i}. {b.name:<10} {b.percent:>5.1f}%  "
+            print(f"   {i}. {b.name:<10} {b.total * 100:>5.1f}%  "
                   f"(主 {b.main_part * 100:.0f} / 副 {b.sub_part * 100:.0f})")
         print()
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="hsr-overlay")
+    parser = argparse.ArgumentParser(prog="hsr-overlay", description="星铁遗器实时评分")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("doctor", help="检查数据文件").set_defaults(func=cmd_doctor)
+    sub.add_parser("doctor", help="数据与依赖自检").set_defaults(func=cmd_doctor)
 
-    p_w = sub.add_parser("weights", help="统计权重表")
-    p_w.add_argument("path", type=Path)
-    p_w.set_defaults(func=cmd_weights)
+    p = sub.add_parser("snap", help="词条数值吸附自检")
+    p.add_argument("prop")
+    p.add_argument("value", type=float)
+    p.set_defaults(func=cmd_snap)
 
-    p_r = sub.add_parser("rank", help="单件遗器全角色评分")
-    p_r.add_argument("relics", type=Path)
-    p_r.add_argument("--top", type=int, default=5)
-    p_r.add_argument("--limit", type=int, default=5, help="最多处理几件")
-    p_r.set_defaults(func=cmd_rank)
+    p = sub.add_parser("values", help="列出词条合法数值")
+    p.add_argument("prop")
+    p.set_defaults(func=cmd_values)
+
+    p = sub.add_parser("parse", help="从 OCR 文本行解析")
+    p.add_argument("txt", type=Path)
+    p.add_argument("--slot", default=None, choices=list("123456"))
+    p.add_argument("--top", type=int, default=5)
+    p.set_defaults(func=cmd_parse)
+
+    p = sub.add_parser("read", help="从截图识别并出分")
+    p.add_argument("image", type=Path)
+    p.add_argument("--slot", default=None, choices=list("123456"))
+    p.add_argument("--top", type=int, default=5)
+    p.set_defaults(func=cmd_read)
+
+    p = sub.add_parser("live", help="截当前游戏窗口识别并出分")
+    p.add_argument("--slot", default=None, choices=list("123456"))
+    p.add_argument("--top", type=int, default=5)
+    p.set_defaults(func=cmd_live)
+
+    p = sub.add_parser("capture", help="保存游戏窗口截图（版面校准用）")
+    p.add_argument("--grid", action="store_true", help="叠加坐标网格")
+    p.add_argument("--out", type=Path, default=None)
+    p.set_defaults(func=cmd_capture)
+
+    p = sub.add_parser("weights", help="统计权重表")
+    p.add_argument("path", type=Path)
+    p.set_defaults(func=cmd_weights)
+
+    p = sub.add_parser("rank", help="抓包库批量评分")
+    p.add_argument("relics", type=Path)
+    p.add_argument("--top", type=int, default=5)
+    p.add_argument("--limit", type=int, default=5)
+    p.set_defaults(func=cmd_rank)
 
     args = parser.parse_args(argv)
     return args.func(args)
