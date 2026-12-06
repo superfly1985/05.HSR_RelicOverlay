@@ -9,19 +9,27 @@
 
 ## 当前阶段
 
-**M2.2 识别层完成，M2.3 端到端打通**（2026-12-06）
+**M3.1 浮层可用**（2026-12-06）：实机截图 → 浮层显示，全程已打通。
 
 | 里程碑 | 状态 |
 |---|---|
 | M0 立项 | ✅ |
 | M1 需求冻结 | ✅ D1–D5 已定，见 `docs/02-决策记录.md` |
-| M2.1 数据层 | ✅ 真实游戏数据 + SRS-N 打分，36 项单测通过 |
-| M2.2 识别层 | ✅ 截图 → OCR → 解析 → 吸附 → 打分，合成图验证通过 |
-| M2.3 端到端 | 🟡 待实机截图校准与计时 |
-| M3 浮层 | ⬜ |
+| M2.1 数据层 | ✅ 真实游戏数据 + SRS-N 打分 |
+| M2.2 识别层 | ✅ 截图 → OCR → 解析 → 吸附 → 打分 |
+| M2.3 实机验证 | ✅ 三个真实 UI 差异已修正，48 项测试 |
+| M3.1 浮层 | ✅ 透明置顶跟随 + 鼠标穿透 + 排除自身捕获 |
 | M3.5 F8/F9 | ⬜ 待抓包样本 |
+| M4 打包 | ⬜ |
 
-合成面板实测：整帧 OCR **418ms**，裁到面板后 **242ms**，打分 2ms —— 在 500ms 预算内。
+实机实测（2560×1440，背包-遗器页）：
+
+| 环节 | 耗时 |
+|---|---|
+| 整帧 OCR | 1397 ms |
+| 裁到详情面板 | **210 ms** |
+| 打分（99 角色） | 2 ms |
+| 画面无变化时的单轮开销 | 约 3 ms（只比缩略图，不跑 OCR） |
 
 ## 快速开始
 
@@ -34,8 +42,19 @@ python scripts/bootstrap_data.py --starrailres ./StarRailRes --srs ./StarRailSco
 # 2. 自检
 PYTHONPATH=src python -m hsr_overlay.cli doctor
 
-# 3. 拿一张截图试识别
-PYTHONPATH=src python -m hsr_overlay.cli read captures/frame.png --slot 3
+# 3. 开浮层（游戏用「无边框窗口」或「窗口」模式，并保持在前台）
+PYTHONPATH=src python -m hsr_overlay.cli overlay
+```
+
+浮层默认**鼠标穿透**，点击会直接落到游戏，不影响操作。想调整位置用
+`--draggable` 启动，拖到合适位置后可以记下来。
+
+不需要浮层时，命令行也能出同样的分数：
+
+```bash
+PYTHONPATH=src python -m hsr_overlay.cli read captures/frame.png   # 单张截图
+PYTHONPATH=src python -m hsr_overlay.cli live                      # 截当前游戏窗口
+PYTHONPATH=src python -m hsr_overlay.cli watch                     # 翻一件报一件
 ```
 
 完整操作与校准方法见 [`docs/05-识别与校准.md`](docs/05-识别与校准.md)。
@@ -44,10 +63,20 @@ PYTHONPATH=src python -m hsr_overlay.cli read captures/frame.png --slot 3
 
 ```
 05.HSR_RelicOverlay/
-├── src/hsr_overlay/     models / game_data / scoring / parse / capture / recognize / locate / cli
-├── scripts/             bootstrap_data.py（数据生成 + 一致性校验）
-├── tests/               36 项单测
-├── data/                运行时数据（不入库）
+├── src/hsr_overlay/
+│   ├── models.py      数据模型
+│   ├── game_data.py   数值吸附 + 主词条查表 + 中文名反查
+│   ├── scoring.py     SRS-N 打分 + 命中次数校验
+│   ├── parse.py       OCR 文本 → 遗器对象（纯函数，可单测）
+│   ├── capture.py     窗口定位、截图、切前台
+│   ├── recognize.py   RapidOCR 封装
+│   ├── locate.py      版面裁剪、帧差、图片保存
+│   ├── monitor.py     识别循环（CLI 与浮层共用）
+│   ├── overlay.py     透明置顶浮层（PySide6）
+│   └── cli.py         命令行
+├── scripts/           bootstrap_data.py（数据生成 + 一致性校验）
+├── tests/             48 项测试，含真实 UI 回归夹具
+├── data/              运行时数据（除 layout.json 外不入库）
 └── docs/
     ├── 01-需求说明.md
     ├── 02-决策记录.md
@@ -62,6 +91,7 @@ PYTHONPATH=src python -m hsr_overlay.cli read captures/frame.png --slot 3
 - 不读游戏内存、不注入进程、不修改游戏文件、不做任何代操作。
 - 数据全部本地存储，不上传任何账号信息。
 - 游戏需使用「无边框窗口」或「窗口」模式；独占全屏无法叠加浮层。
+- 外部截图只能抓**前台**画面，游戏被其他窗口遮住时抓不到（这是所有屏幕截图方案的共同限制）。
 
 ## 关键设计
 
@@ -71,6 +101,7 @@ PYTHONPATH=src python -m hsr_overlay.cli read captures/frame.png --slot 3
 | 识别策略 | 不做全字段硬识别，靠「数值吸附 + 命中次数校验」容错 |
 | 打分口径 | SRS-N：主词条 50% + 副词条 50%，`c + 0.1k` 精确反推 |
 | 出错行为 | 宁可不出分，也不出错的分 |
+| 浮层自身干扰 | `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`，让浮层对自己的截图不可见 |
 
 ## 相关项目
 

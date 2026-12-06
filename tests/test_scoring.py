@@ -121,7 +121,7 @@ def test_rank_orders_descending():
 def test_low_roll_values_round_trip(prop):
     """3 次命中之内的数值可以被唯一还原。"""
     spec = ROLLS[prop]
-    for count in range(4):
+    for count in range(1, 4):
         for boost in range(count * spec.max_steps + 1):
             value = spec.base * count + spec.step * boost
             snap = DATA.snap(prop, value)
@@ -138,7 +138,7 @@ def test_high_roll_values_are_idempotent(prop):
     吸附后的合法值不变（幂等），不要求还原出唯一组合。
     """
     spec = ROLLS[prop]
-    for count in range(spec.max_hits + 1):
+    for count in range(1, spec.max_hits + 1):
         for boost in range(count * spec.max_steps + 1):
             value = spec.base * count + spec.step * boost
             first = DATA.snap(prop, value)
@@ -218,3 +218,12 @@ def test_validate_hits_flags_out_of_range_total():
     )
     msg = validate_hits(relic, DATA)
     assert msg is not None and "6" in msg and "8" in msg
+
+
+def test_zero_hits_is_rejected():
+    """副词条必然至少命中一次。读到的值小到只能解成 c=0，说明读数错了，
+    必须报错而不是安静地给出 0.0（例如速度 2.6 被读成 0.026）。"""
+    with pytest.raises(SnapError):
+        DATA.snap(CR, 0.0)
+    with pytest.raises(SnapError):
+        DATA.snap(CR, 0.004)

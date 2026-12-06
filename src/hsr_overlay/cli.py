@@ -6,6 +6,8 @@
     hsr-overlay parse <txt> [--slot 3]     从 OCR 文本行解析（离线调试/回归）
     hsr-overlay read <png> [--slot 3]      从截图识别并出分
     hsr-overlay live [--slot 3]            截当前游戏窗口 → 识别 → 出分（演示 M2.3）
+    hsr-overlay watch                      实时监听，翻遗器就出分（悬浮窗前身）
+    hsr-overlay overlay                    悬浮窗：贴在游戏画面上显示评分
     hsr-overlay capture [--grid]           存一张游戏窗口截图，用于版面校准
     hsr-overlay rank <relics.json>         抓包库模式：批量评分
 """
@@ -14,11 +16,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
 from pathlib import Path
 
 from . import scoring
+from .format import format_prop, format_value, slot_name
 from .game_data import GameData, load_game_data
 from .importer import load_relics
 from .models import Relic
@@ -54,31 +56,10 @@ def load_chars(data_dir: Path):
 # ---------------------------------------------------------------- 输出渲染
 
 
-def format_prop(data: GameData, prop: str) -> str:
-    info = data.affix_names.get(prop)
-    return info.name if info else prop
-
-
-def format_value(data: GameData, prop: str, value: float) -> str:
-    """按**游戏 UI 的显示规则**格式化，不是按数学四舍五入。
-
-    游戏对词条数值一律截断而非四舍五入：3.456% 显示 3.4%，3.888% 显示 3.8%。
-    用 .1f 会得到 3.5% / 3.9%，跟屏幕上看到的不一致，会让人以为识别错了。
-    flat 类同理：56.448 显示 56；只有速度这种小数值保留一位小数。
-    """
-    info = data.affix_names.get(prop)
-    if info and info.percent:
-        return f"{math.floor(value * 1000) / 10:.1f}%"
-    if value >= 10:
-        return str(math.floor(value))
-    return f"{math.floor(value * 10) / 10:.1f}"
-
-
 def print_result(panel, data: GameData, top: list, checks: str | None) -> None:
     relic = panel.relic
     assert relic is not None
-    slot_name = {"1": "头部", "2": "手部", "3": "躯干", "4": "脚部", "5": "位面球", "6": "连结绳"}[relic.slot]
-    title = f"{slot_name} · {panel.set_name or '未知套装'} · +{relic.level}"
+    title = f"{slot_name(relic.slot)} · {panel.set_name or '未知套装'} · +{relic.level}"
     print(f"\n── {title} " + "─" * max(0, 46 - len(title) * 2))
     main_txt = format_value(data, relic.main_key, relic.main_value)
     print(f"  主  {format_prop(data, relic.main_key):<8} {main_txt:>8}")
@@ -277,6 +258,81 @@ def cmd_live(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_watch(args: argparse.Namespace) -> int:
+    """实时监听：画面一变就识别，翻到新遗器就打印它的分数。
+
+    这是悬浮窗之前的最小可用形态，也是验证识别准确率的唯一办法——
+    挨个截图测不如在游戏里翻一遍背包。
+    """
+    import time  # noqa: PLC0415
+
+    from .capture import bring_to_front, find_game_window, is_foreground  # noqa: PLC0415
+    from .locate import load_layout  # noqa: PLC0415
+    from .monitor import Monitor  # noqa: PLC0415
+
+    data = load_game_data(DATA_DIR)
+    chars = load_chars(DATA_DIR)
+    win = find_game_window()
+    print(f"窗口: {win.title}  {win.width}x{win.height}")
+    if not is_foreground(win) and not bring_to_front(win):
+        print("游戏不在前台，截到的是遮挡窗口。请把游戏切到前台后重试。")
+        return 1
+
+    monitor = Monitor(
+        data, chars.values(), win, layout=load_layout(DATA_DIR), top_n=args.top
+    )
+    print("监听中：在游戏里翻遗器，每识别到新的一件就打印分数。Ctrl+C 结束。")
+    print("-" * 60)
+    deadline = time.monotonic() + args.duration if args.duration > 0 else None
+    try:
+        while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                print("-" * 60)
+                print(f"到时间结束：识别到 {monitor.seen} 件，"
+                      f"另有 {monitor.failures} 次画面变化没读全。")
+                return 0
+            report = monitor.poll()
+            if report is None:
+                if args.verbose and monitor.last_note:
+                    print(f"  · 没读全：{monitor.last_note}")
+                    monitor.last_note = ""
+                time.sleep(args.interval)
+                continue
+            relic = report.relic
+            subs = " ".join(
+                f"{format_prop(data, s.prop)}{format_value(data, s.prop, s.value)}"
+                for s in report.panel.subs
+            )
+            print(
+                f"[{monitor.seen:>3}] {report.slot_name} +{relic.level} "
+                f"{report.panel.set_name or '未知套装'} | "
+                f"主 {format_prop(data, relic.main_key)}"
+                f"{format_value(data, relic.main_key, relic.main_value)} | {subs}"
+            )
+            if report.check:
+                print(f"      ! {report.check}")
+            for i, b in enumerate(report.top, 1):
+                print(f"      {i}. {b.name:<10} {b.total * 100:>5.1f}%")
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        print("-" * 60)
+        print(f"结束：识别到 {monitor.seen} 件，另有 {monitor.failures} 次画面变化没读全。")
+    return 0
+
+
+def cmd_overlay(args: argparse.Namespace) -> int:
+    from .overlay import run  # noqa: PLC0415 延迟导入：无 UI 需求时不依赖 PySide6
+
+    return run(
+        DATA_DIR,
+        top_n=args.top,
+        interval=args.interval,
+        click_through=not args.draggable,
+        duration=args.duration,
+        verbose=args.verbose,
+    )
+
+
 def cmd_capture(args: argparse.Namespace) -> int:
     from .capture import find_game_window, grab  # noqa: PLC0415
     from .locate import annotate_grid, save_image  # noqa: PLC0415
@@ -359,6 +415,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--slot", default=None, choices=list("123456"))
     p.add_argument("--top", type=int, default=5)
     p.set_defaults(func=cmd_live)
+
+    p = sub.add_parser("watch", help="实时监听：翻遗器就出分（悬浮窗前身）")
+    p.add_argument("--top", type=int, default=5)
+    p.add_argument("--interval", type=float, default=0.35,
+                   help="两次检测的最小间隔秒数（默认 0.35）")
+    p.add_argument("--verbose", action="store_true", help="打印识别未完成的提示")
+    p.add_argument("--duration", type=float, default=0.0,
+                   help="运行秒数，0 表示一直跑到 Ctrl+C")
+    p.set_defaults(func=cmd_watch)
+
+    p = sub.add_parser("overlay", help="悬浮窗：贴在游戏画面上显示评分")
+    p.add_argument("--top", type=int, default=5)
+    p.add_argument("--interval", type=float, default=0.3,
+                   help="两次检测的最小间隔秒数（默认 0.3）")
+    p.add_argument("--draggable", action="store_true",
+                   help="可拖拽（默认鼠标穿透，点击直接落到游戏）")
+    p.add_argument("--duration", type=float, default=0.0, help="运行秒数，0 表示常驻")
+    p.add_argument("--verbose", action="store_true", help="在控制台打印每次识别结果")
+    p.set_defaults(func=cmd_overlay)
 
     p = sub.add_parser("capture", help="保存游戏窗口截图（版面校准用）")
     p.add_argument("--grid", action="store_true", help="叠加坐标网格")

@@ -106,7 +106,10 @@ class GameData:
             raise SnapError(f"缺少词条 {prop} 的单次数值，请先跑 scripts/bootstrap_data.py")
 
         best: tuple[float, int, int, float] | None = None
-        for count in range(0, spec.max_hits + 1):
+        # 从 c=1 起枚举：副词条既然出现在面板上，至少命中过一次。允许 c=0 会让
+        # 一个读错的小数值（例如把速度 2.6 读成 0.026）安静地吸附成 0.0，
+        # 表面上"有效"实则错得离谱。宁可报错让人复核。
+        for count in range(1, spec.max_hits + 1):
             for boost in range(0, count * spec.max_steps + 1):
                 candidate = spec.base * count + spec.step * boost
                 err = abs(candidate - value)

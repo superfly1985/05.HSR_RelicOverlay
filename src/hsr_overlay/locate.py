@@ -100,6 +100,31 @@ def save_image(frame, path: str | Path) -> Path:
     return out
 
 
+def frame_signature(frame, size: int = 48):
+    """把一帧压成小灰度图，用于判断「画面有没有变」。
+
+    实时监听不能靠固定间隔硬 OCR：OCR 一次 200ms 以上，常驻轮询会让 CPU
+    一直有负载（违反 N2 的空闲近零）。先比缩略图，画面真变了才走识别。
+    """
+    import cv2  # noqa: PLC0415
+    import numpy as np  # noqa: PLC0415
+
+    gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    small = cv2.resize(gray, (size, size), interpolation=cv2.INTER_AREA)
+    return small.astype(np.int16)
+
+
+def frame_changed(a, b, threshold: float = 1.5) -> bool:
+    """两帧缩略图平均灰度差超过阈值即认为画面变了。"""
+    if a is None or b is None:
+        return True
+    if a.shape != b.shape:
+        return True
+    import numpy as np  # noqa: PLC0415
+
+    return float(np.abs(a - b).mean()) > threshold
+
+
 def annotate_grid(frame, step: int = 100, color: tuple[int, int, int] = (0, 0, 255)):
     """在帧上叠坐标网格，用于人工量取面板位置。纯 numpy，无需 cv2。"""
     out = frame.copy()
