@@ -12,7 +12,8 @@ dist-electron/
 release/
 
 # 本地数据（遗器库、OCR 截图、调试帧）
-data/
+data/*
+!data/README.md
 captures/
 debug/
 *.local.json
