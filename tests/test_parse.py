@@ -316,3 +316,76 @@ def test_pending_row_with_value_merged_in_same_line():
     assert len(pending) == 1
     assert pending[0].key == "CriticalChanceBase"
     assert pending[0].value == pytest.approx(0.02592)
+
+
+def test_single_digit_main_value_still_parses():
+    """脚部速度 +0 的主词条数值是「4」——单位数太窄，检测框提不出来，只剩名字。
+
+    实机表现：这一件永远识别不了。`choose_main` 只认有数值的候选，全部落空后
+    退回「最上面一行」，把第 1 条副词条当主词条，于是报「应为 0.0864，读到 0.054」。
+
+    主词条值由 (部位, 词条, 等级) 唯一确定，名字在就够——按标准值认定。
+    """
+    lines = [
+        line("脚部", y=0.03),
+        line("等级 +0", y=0.06),
+        line("速度", y=0.10, h=0.05),  # 数值「4」整段丢失
+        line("暴击率 3.2%", y=0.20),
+        line("暴击伤害 6.5%", y=0.23),
+        line("生命值 4.3%", y=0.26),
+    ]
+    panel = build_relic(lines, DATA)
+    assert panel.relic is not None, panel.warnings
+    assert panel.relic.main_key == "SpeedDelta"
+    assert panel.relic.main_value == pytest.approx(4.032)
+    assert any("没读到数值" in w for w in panel.warnings)
+    # 三条副词条一条都不能被主词条顶掉
+    assert [s.key for s in panel.relic.substats] == [
+        "CriticalChanceBase", "CriticalDamageBase", "HPAddedRatio",
+    ]
+
+
+def test_missing_value_name_outside_slot_mains_is_not_taken_as_main():
+    """缺值的行也必须属于**本部位**的主词条键，否则不能当主词条。
+
+    没有这道限制，「击破特攻」「暴击率」这类副词条一旦漏读数值，就会被扶正成
+    主词条，然后用标准值硬凑一件并不存在的遗器。
+    """
+    lines = [
+        line("脚部", y=0.03),
+        line("等级 +0", y=0.06),
+        line("暴击率", y=0.10, h=0.05),  # 缺值，但脚部没有暴击率主词条
+        line("暴击伤害 6.5%", y=0.23),
+        line("生命值 4.3%", y=0.26),
+    ]
+    panel = build_relic(lines, DATA)
+    assert panel.relic is None
+    assert any("主词条" in w for w in panel.warnings)
+
+
+def test_ambiguous_name_without_value_resolves_to_slot_flat_main():
+    """「生命值」有百分比/固定值两版，缺数值时正常会被判「无法判断」而丢弃。
+
+    但部位 1 的主词条只有固定值那一版（部位 2 同理），所以它其实是可以唯一确定的。
+    不补这条，头部「生命值 38」缺数值时整件也会识别不了——和速度是同一个 bug 的
+    第二个入口。
+    """
+    lines = [
+        line("头部", y=0.03),
+        line("等级 +0", y=0.06),
+        line("生命值", y=0.10, h=0.05),  # 数值「38」丢失，且名字有两种版本
+        line("暴击率 3.2%", y=0.20),
+        line("暴击伤害 6.5%", y=0.23),
+    ]
+    # 夹具默认没给部位 1 的档位表（真实数据是有的），这里补齐
+    head_data = GameData(
+        rolls=dict(DATA.rolls),
+        main_affixes={**DATA.main_affixes, "1": {"HPDelta": {"base": 112.896, "step": 9.72}}},
+        affix_names=dict(DATA.affix_names),
+        characters=dict(DATA.characters),
+        relic_sets=dict(DATA.relic_sets),
+    )
+    panel = build_relic(lines, head_data)
+    assert panel.relic is not None, panel.warnings
+    assert panel.relic.main_key == "HPDelta"
+    assert panel.relic.main_value == pytest.approx(112.896)

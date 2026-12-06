@@ -426,6 +426,70 @@ def choose_main(
     return None, None
 
 
+def main_from_name(
+    lines: list[OcrLine],
+    slot: str | None,
+    level: int | None,
+    data: GameData,
+    above: float | None = None,
+) -> tuple[AffixHit, float] | None:
+    """名字读到了、数值没读到时，按 (部位, 词条, 等级) 直接取主词条的标准值。
+
+    为什么需要这条兜底：主词条的数值如果是**单位数**（脚部速度 +0 = 「4」），
+    RapidOCR 的检测框根本提不出来，整行只剩「速度」两个字。而 `choose_main`
+    只认有数值的候选，于是全部落空，只能退回「最上面一行」——那正好是第 1 条
+    副词条，`match_main` 随即报「应为 0.0864，读到 0.054」，用户看到的是这件
+    遗器一直识别不了（实机表现为卡片停在「识别期间画面又变了」）。
+
+    这条路径在原理上是安全的：主词条值由 (部位, 词条, 等级) 唯一确定，读不读得到
+    那一位数字都不影响结论。但必须守住四个前提，否则会把副词条误当主词条：
+
+    | 前提 | 挡住什么 |
+    |---|---|
+    | 该词条必须是**本部位**的合法主词条键，且只有唯一一版 | 「击破特攻」永远不会成为主词条；「生命值」在部位 1 自动落到固定值那一版 |
+    | 只在 `choose_main` 完全落空时启用 | 主词条有数值时优先走反校验，走不到这里 |
+    | 行里没有数值（有数值的走反校验） | 不跟 `choose_main` 抢活儿 |
+    | 位置必须在副词条区**上方**（`above`） | 部位 4 的「防御力」既是主词条名也是常见副词条名，靠位置分开 |
+
+    残余风险：主词条名字 OCR 失败、而刚好有一条缺值的副词条名也是本部位主词条键、
+    且位置在上方。概率极低（要先缺名字、再缺数值、还要位置靠上），且它比现状
+    （整件识别失败）好。
+    """
+    if slot is None or level is None:
+        return None
+    legal = data.main_affixes.get(str(slot), {})
+    for line in sorted(lines, key=lambda l: (l.cy, l.x)):
+        if above is not None and line.cy > above:
+            continue
+        text, pending = split_locked(clean(line.text))
+        if AFFIX_LINE.match(text):
+            continue  # 有数值的行归 choose_main 管
+        if not (2 <= len(text) <= 8):
+            continue
+        props = [p for p in data.name_index.get(text, []) if p in legal]
+        if len(props) != 1:
+            continue
+        prop = props[0]
+        try:
+            value = data.main_value(slot, prop, level)
+        except (SnapError, KeyError):
+            continue
+        if value <= 0:
+            continue
+        return (
+            AffixHit(
+                line=line,
+                name=text,
+                prop=prop,
+                value=None,
+                percent=data.affix_names[prop].percent,
+                pending=pending,
+            ),
+            value,
+        )
+    return None
+
+
 def infer_panel_box(hits: list[AffixHit], margin: float = 0.06) -> tuple[float, float] | None:
     """由词条行的横向范围推断详情面板的 x 区间，用于限定其余字段的搜索范围。
 
@@ -540,9 +604,29 @@ def build_relic(
     # 位置判据只是初值：真正的主词条用 (部位, 等级) 反校验从上往下选出来。
     # 位置判据在「主词条行 OCR 失败」或「某个副词条框被判得更靠上」时会指错行。
     picked_hit, picked_value = choose_main(valued, panel.slot, panel.level, data)
+    if picked_hit is None:
+        # 反校验全部落空：典型是主词条数值是单位数（速度 4），检测框提不出来。
+        # 名字还在就够了——主词条值由 (部位, 词条, 等级) 唯一确定。
+        # above 是副词条区的最上沿：主词条一定在它上面。
+        above = min((h.line.cy for h in cluster), default=None)
+        by_name = main_from_name(scope, panel.slot, panel.level, data, above=above)
+        if by_name is not None:
+            picked_hit, picked_value = by_name
+            panel.warnings.append(
+                f"主词条 {picked_hit.name} 没读到数值，按 +{panel.level} 的标准值 "
+                f"{picked_value:g} 认定"
+            )
     if picked_hit is not None:
         main_hit = picked_hit
-        sub_hits = [h for h in ordered if h is not picked_hit]
+        # 按行位置排除，不能用 `is`：main_from_name 是从原始 OCR 行重建的 AffixHit，
+        # 和 `ordered` 里那条（同名同位置、value=None）不是同一个对象，用对象比较
+        # 会把它漏在副词条里，于是同一行既当主词条又当副词条。
+        main_cy, main_x = picked_hit.line.cy, picked_hit.line.x
+        sub_hits = [
+            h for h in ordered
+            if not (abs(h.line.cy - main_cy) <= max(h.line.h, picked_hit.line.h) * 0.7
+                    and abs(h.line.x - main_x) <= 0.03)
+        ]
     else:
         main_hit, sub_hits = split_main_sub(valued)
     main_value: float | None = picked_value
@@ -573,9 +657,12 @@ def build_relic(
         except (SnapError, KeyError) as exc:
             panel.warnings.append(f"主词条校验失败：{exc}")
             return panel
+    # 走 main_from_name 时这一行本来就没有数值，raw 用标准值填——它已经是被
+    # (部位, 词条, 等级) 定死的那个数，偏差恒为 0。
+    raw = main_hit.value if main_hit.value is not None else main_value
     panel.main = SnapResult(
-        prop=main_hit.prop, raw=main_hit.value, value=main_value,
-        count=0, boost=0, error=abs(main_hit.value - main_value),
+        prop=main_hit.prop, raw=raw, value=main_value,
+        count=0, boost=0, error=abs(raw - main_value),
     )
 
     subs: list[SubStat] = []
