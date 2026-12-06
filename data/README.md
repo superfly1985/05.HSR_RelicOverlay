@@ -38,6 +38,7 @@ python scripts/bootstrap_data.py --starrailres ./StarRailRes --srs ./StarRailSco
 | `meta.json` | 生成溯源：上游 commit、各表条目数 | 生成时写入 |
 | `layout.json` | 可选：面板裁剪比例（手工校准生成） | [`05-识别与校准.md`](../docs/05-识别与校准.md) |
 | `relic_library.json` | 可选：抓包导出的全背包遗器 | reliquary-archiver |
+| `settings.json` | 可选：界面偏好（显示条数、鼠标穿透、拖过的位置） | 程序自动写入，删掉即恢复默认 |
 
 ## 硬性约束
 

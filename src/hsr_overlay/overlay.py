@@ -577,6 +577,9 @@ class HotKeys(QObject):
 
 
 class Overlay(QWidget):
+    # 用户拖着卡片换了位置（逻辑像素下的窗口内相对比例），由 run() 落盘
+    anchor_changed = Signal(float, float)
+
     def __init__(self, card: ReportCard, win: WindowInfo, click_through: bool = True,
                  visible: bool = True, anchor: tuple[float, float] | None = None):
         super().__init__()
@@ -624,6 +627,10 @@ class Overlay(QWidget):
         self._follow.start(200)
 
     # --- 自身捕获 ---
+
+    @property
+    def click_through(self) -> bool:
+        return self._click_through
 
     def showEvent(self, event) -> None:  # noqa: N802 Qt 命名
         """每次显示后再补一次亲和性。
@@ -679,14 +686,41 @@ class Overlay(QWidget):
         y = max(y, top + 8)
         self.move(int(x), int(y))
 
+    def set_click_through(self, on: bool) -> None:
+        """切换鼠标穿透。关掉之后卡片才能被点住拖动。
+
+        顺序和启动时一样有讲究：改 WS_EX_TRANSPARENT 会重建合成表面，把窗口的
+        截图亲和性一起清掉，所以每次切换后必须补设一次亲和性——否则下一次截图
+        就会把卡片上的字读成游戏面板。
+        """
+        self._click_through = on
+        hwnd = int(self.winId())
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, on)
+        set_click_through(hwnd, on)
+        exclude_from_capture(hwnd)
+        self.capture_excluded = capture_excluded(hwnd)
+
+    def set_anchor(self, anchor: tuple[float, float]) -> None:
+        self.anchor = anchor
+        self._apply_position()
+
     def toggle_visible(self) -> bool:
         """F9：临时收起/放出浮层。返回当前是否可见。"""
-        self._user_hidden = not self._user_hidden
-        if self._user_hidden:
+        return self.set_visible_user(self._user_hidden)
+
+    def set_visible_user(self, visible: bool) -> bool:
+        """按「用户想要的状态」设可见性，而不是取反。
+
+        托盘菜单勾的是「显示浮层」，传过来的是目标状态；如果内部再取反一次，
+        菜单的勾选状态和窗口实际状态会各说各话，点两下就错位了。
+        """
+        self._user_hidden = not visible
+        if not visible:
             self.hide()
         elif is_foreground(self.win):
+            # 游戏不在前台时先不弹：等 _track 发现它回到前台再显示
             self.show()
-        return not self._user_hidden
+        return visible
 
     def _track(self) -> None:
         if self._user_hidden:
@@ -715,24 +749,52 @@ class Overlay(QWidget):
             self.move(event.globalPosition().toPoint() - self._drag_from)
 
     def mouseReleaseEvent(self, _event) -> None:  # noqa: N802
+        if self._drag_from is None:
+            return
         self._drag_from = None
+        # 记下新位置：换算成「窗口内相对比例」，换分辨率/窗口大小都还落在同一块
+        # 区域上；存绝对像素的话换个分辨率就飞到屏幕外了。
+        left, top, width, height = window_rect(self.win)
+        dpr = self.devicePixelRatioF() or 1.0
+        left, top, width, height = left / dpr, top / dpr, width / dpr, height / dpr
+        if width <= 0 or height <= 0:
+            return
+        ax = min(1.0, max(0.0, (self.x() - left) / width))
+        ay = min(1.0, max(0.0, (self.y() - top) / height))
+        self.anchor = (ax, ay)
+        self.anchor_changed.emit(ax, ay)
+
 
 
 # ---------------------------------------------------------------- 入口
 
 
-def run(data_dir: Path, top_n: int = 5, interval: float = 0.3,
-        click_through: bool = True, duration: float = 0.0,
+def run(data_dir: Path, top_n: int | None = None, interval: float = 0.3,
+        click_through: bool | None = None, duration: float = 0.0,
         verbose: bool = False, debug_dir: Path | None = None,
-        anchor: tuple[float, float] | None = None) -> int:
-    """启动浮层。返回退出码。"""
+        anchor: tuple[float, float] | None = None,
+        tray: bool = True) -> int:
+    """启动浮层。返回退出码。
+
+    `top_n` / `click_through` / `anchor` 传 None 表示「听设置文件的」：命令行显式
+    给了值就以命令行为准，没给就沿用上次在托盘菜单里调好的，免得每次启动都要重设。
+    """
     from .cli import load_chars
     from .game_data import load_game_data
     from .locate import load_layout
+    from .settings import load_settings, save_settings, settings_path
+    from .tray import Tray
 
     data = load_game_data(data_dir)
     chars = load_chars(data_dir)
     layout = load_layout(data_dir)
+
+    first_run = not settings_path(data_dir).exists()
+    settings = load_settings(data_dir)
+    top_n = settings.top_n if top_n is None else top_n
+    click_through = settings.click_through if click_through is None else click_through
+    if anchor is None:
+        anchor = settings.anchor
 
     try:
         win = find_game_window()
@@ -741,6 +803,10 @@ def run(data_dir: Path, top_n: int = 5, interval: float = 0.3,
         return 1
 
     app = QApplication.instance() or QApplication([])
+    # 浮层是唯一窗口，而它会在切出游戏时自动隐藏；不关掉这个开关，Qt 有可能在
+    # 「最后一个窗口不可见」时顺手把整个进程结束掉——后台常驻的东西不能这样死。
+    app.setQuitOnLastWindowClosed(False)
+
     card = ReportCard()
     card.set_data(data)
     card.show_status("打开遗器详情，自动显示评分")
@@ -763,16 +829,110 @@ def run(data_dir: Path, top_n: int = 5, interval: float = 0.3,
     if keys.failed:
         print(f"热键注册失败：{', '.join(keys.failed)}（可能被其他程序占用）", flush=True)
 
-    def toggle_overlay() -> None:
+    # --- 托盘 ---
+
+    tray_icon: Tray | None = None
+    if tray:
+        tray_icon = Tray(top_n=top_n, click_through=click_through)
+        if not tray_icon.show():
+            print("系统托盘不可用，跳过小图标（其他功能照常）", flush=True)
+            tray_icon = None
+        elif first_run:
+            # 第一次运行必弹：Win11 默认把新图标塞进 `^` 溢出区，不提示的话
+            # 任务栏上看起来「什么都没发生」。顺手写一份默认设置，让气泡只
+            # 出现这一次，用户也能在 data/settings.json 里看到可调项。
+            save_settings(data_dir, settings)
+            tray_icon.notify(
+                "已缩到任务栏托盘",
+                "左键显示/隐藏浮层，右键进设置。\n若只在 ^ 里看到图标，"
+                "把它拖到任务栏上就能常驻。",
+            )
+
+    def remember() -> None:
+        settings.top_n = monitor.top_n
+        settings.click_through = overlay.click_through
+        save_settings(data_dir, settings)
+
+    def apply_visible(visible: bool) -> None:
         # 藏起来时顺手停掉识别：看不见的东西没必要每 0.3 秒抓一次屏
-        if overlay.toggle_visible():
+        if visible:
             worker.resume()
             print("浮层已显示", flush=True)
         else:
             worker.pause()
-            print("浮层已隐藏（F9 恢复）", flush=True)
+            print("浮层已隐藏（F9 或托盘菜单恢复）", flush=True)
+        if tray_icon is not None:
+            tray_icon.set_visible(visible)
+
+    def toggle_overlay() -> None:
+        apply_visible(overlay.toggle_visible())
+
+    def set_top_n(n: int) -> None:
+        monitor.top_n = n
+        remember()
+        if tray_icon is not None:
+            tray_icon.set_top_n(n)
+        print(f"显示条数改为 {n}", flush=True)
+        worker.force_read()  # 立刻按新条数重算一遍，别让人等下一次翻页
+
+    def set_click_through(on: bool) -> None:
+        overlay.set_click_through(on)
+        remember()
+        if tray_icon is not None:
+            tray_icon.set_click_through(on)
+        print(f"鼠标穿透：{'开' if on else '关（可以拖动卡片了）'}", flush=True)
+
+    def save_anchor(ax: float, ay: float) -> None:
+        settings.anchor = (ax, ay)
+        save_settings(data_dir, settings)
+        print(f"卡片位置已记住：{ax:.3f},{ay:.3f}", flush=True)
+
+    def reset_anchor() -> None:
+        overlay.set_anchor(layout.card)
+        settings.anchor = None
+        save_settings(data_dir, settings)
+        print(f"卡片位置恢复默认：{layout.card[0]:.3f},{layout.card[1]:.3f}", flush=True)
+
+    def open_captures() -> None:
+        from PySide6.QtCore import QUrl  # noqa: PLC0415
+        from PySide6.QtGui import QDesktopServices  # noqa: PLC0415
+
+        from .cli import CAPTURE_DIR  # noqa: PLC0415
+
+        try:
+            CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(CAPTURE_DIR)))
+
+    def show_status(text: str) -> None:
+        """状态也同步到托盘：不展开菜单、不看游戏画面也能知道它在干什么。"""
+        if tray_icon is not None:
+            tray_icon.set_status(text)
 
     keys.toggle.connect(toggle_overlay)
+    overlay.anchor_changed.connect(save_anchor)
+    worker.status.connect(show_status)
+    worker.absent.connect(show_status)
+
+    if tray_icon is not None:
+        tray_icon.toggle.connect(toggle_overlay)
+        tray_icon.force.connect(worker.force_read)
+        tray_icon.top_n_changed.connect(set_top_n)
+        tray_icon.click_through_changed.connect(set_click_through)
+        tray_icon.reset_anchor.connect(reset_anchor)
+        tray_icon.open_captures.connect(open_captures)
+        tray_icon.quit.connect(app.quit)
+        tray_icon.set_status("待机：打开游戏里的遗器详情")
+
+        def report_status(report) -> None:
+            top = report.top[0] if report.top else None
+            name = report.panel.set_name or report.slot_name
+            tray_icon.set_status(
+                f"{name} · {top.name} {top.total * 100:.1f}%" if top else name
+            )
+
+        worker.report.connect(report_status)
 
     if duration > 0:
         QTimer.singleShot(int(duration * 1000), app.quit)
@@ -780,7 +940,8 @@ def run(data_dir: Path, top_n: int = 5, interval: float = 0.3,
     ax, ay = overlay.anchor
     print(f"浮层已启动（{'鼠标穿透' if click_through else '可拖拽'}），"
           f"锚点 {ax:.3f},{ay:.3f}（窗口内相对位置，卡片左上角）。", flush=True)
-    print("F8 立即重读 · F9 显示/隐藏浮层", flush=True)
+    hint = " · 托盘图标右键进设置" if tray_icon is not None else ""
+    print(f"F8 立即重读 · F9 显示/隐藏浮层{hint}", flush=True)
     if overlay.capture_excluded:
         print("自身捕获排除：生效（浮层不会出现在截图里）", flush=True)
     else:
@@ -793,5 +954,7 @@ def run(data_dir: Path, top_n: int = 5, interval: float = 0.3,
     finally:
         keys.stop()
         worker.stop()
+        if tray_icon is not None:
+            tray_icon.hide()
         overlay.close()
     return 0

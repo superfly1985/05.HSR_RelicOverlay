@@ -15,6 +15,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "windows")
 
+from PySide6.QtCore import QPoint, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from hsr_overlay.capture import WindowInfo  # noqa: E402
@@ -385,3 +386,64 @@ def test_card_renders_pending_and_inferred(app):
     # grab() 给的是设备像素（125% 缩放会放大 1.24 倍），换算回逻辑宽度才算
     assert pixmap.width() / pixmap.devicePixelRatio() == pytest.approx(CARD_W, abs=1)
     assert any(m.pending for b in report.top for m in b.marks)
+
+
+def test_drag_reports_relative_anchor(app):
+    """拖动结束后要报出「窗口内相对比例」，而不是像素。
+
+    存像素的话：换分辨率或把游戏窗口化，卡片就落到屏幕外；存比例才能跟着
+    面板一起缩放。这里用 hwnd=0 的假窗口（window_rect 会退回 WindowInfo 里的值），
+    把卡片挪到一个已知位置，检查算出来的比例。
+    """
+    win = WindowInfo(0, "test", 0, 0, 2560, 1440)
+    card = ReportCard()
+    card.set_data(DATA)
+    overlay = Overlay(card, win, click_through=False, visible=False, anchor=(0.72, 0.60))
+    card.show_report(_report(4, top_n=5))
+    app.processEvents()
+
+    got: list[tuple[float, float]] = []
+    overlay.anchor_changed.connect(lambda x, y: got.append((x, y)))
+
+    dpr = overlay.devicePixelRatioF() or 1.0
+    overlay.move(int(0.5 * win.width / dpr), int(0.25 * win.height / dpr))
+    overlay._drag_from = QPoint(0, 0)      # 假装刚才按住拖过
+    overlay.mouseReleaseEvent(None)
+
+    assert len(got) == 1
+    ax, ay = got[0]
+    assert ax == pytest.approx(0.50, abs=0.01), f"水平比例 {ax:.3f}"
+    assert ay == pytest.approx(0.25, abs=0.01), f"竖直比例 {ay:.3f}"
+    assert overlay.anchor == got[0], "overlay 自己的锚点也要跟着更新"
+
+
+def test_set_click_through_can_be_toggled_at_runtime(app):
+    """托盘菜单里切换穿透后，窗口要真的能接鼠标事件。
+
+    没关掉 WA_TransparentForMouseEvents 时窗口收不到点击，用户会以为「拖不动」；
+    关掉之后也必须补设截图亲和性，否则下一次截图会把卡片读成游戏面板。
+    """
+    win = WindowInfo(0, "test", 0, 0, 2560, 1440)
+    card = ReportCard()
+    card.set_data(DATA)
+    overlay = Overlay(card, win, click_through=True, visible=False)
+
+    assert overlay.click_through is True
+    overlay.set_click_through(False)
+    assert overlay.click_through is False
+    assert overlay.testAttribute(Qt.WA_TransparentForMouseEvents) is False
+    overlay.set_click_through(True)
+    assert overlay.click_through is True
+    assert overlay.testAttribute(Qt.WA_TransparentForMouseEvents) is True
+
+
+def test_set_visible_user_follows_requested_state(app):
+    """按「目标状态」设可见性，而不是取反。托盘勾选与实际状态不能各说各话。"""
+    win = WindowInfo(0, "test", 0, 0, 2560, 1440)
+    card = ReportCard()
+    card.set_data(DATA)
+    overlay = Overlay(card, win, visible=False)
+
+    assert overlay.set_visible_user(False) is False
+    assert overlay.set_visible_user(False) is False   # 幂等，不会翻回来
+    assert overlay.toggle_visible() is True           # 从「用户藏起」翻到显示

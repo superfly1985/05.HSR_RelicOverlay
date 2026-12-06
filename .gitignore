@@ -16,6 +16,7 @@ release/
 data/*
 !data/README.md
 !data/layout.json
+# settings.json（界面偏好）故意不入库：每台机器的口味不同
 captures/
 debug/
 *.local.json

@@ -374,13 +374,25 @@ def parse_anchor(text: str) -> tuple[float, float]:
 def cmd_anchor(args: argparse.Namespace) -> int:
     """查看/修改浮层卡片在游戏窗口里的落点（窗口内相对比例）。"""
     from .locate import load_layout, set_card_anchor  # noqa: PLC0415
+    from .settings import load_settings, save_settings  # noqa: PLC0415
 
     if args.x is None or args.y is None:
         layout = load_layout(DATA_DIR)
         print(f"当前锚点: card = [{layout.card[0]}, {layout.card[1]}]  （data/layout.json）")
+        override = load_settings(DATA_DIR).anchor
+        if override is not None:
+            print(f"注意：托盘里拖过卡片，实际用的是 [{override[0]}, {override[1]}]"
+                  "  （data/settings.json 覆盖了校准值）")
         print("修改：hsr-overlay anchor 0.72 0.50   # 卡片左上角占窗口宽/高的比例")
         return 0
     path = set_card_anchor(DATA_DIR, args.x, args.y)
+    # 校准值和「拖出来的位置」是两回事：手动校准就该让校准值生效，所以把
+    # 用户拖出来的覆盖值清掉，否则改了 layout.json 却发现浮层纹丝不动。
+    settings = load_settings(DATA_DIR)
+    if settings.anchor is not None:
+        settings.anchor = None
+        save_settings(DATA_DIR, settings)
+        print("已清除 data/settings.json 里拖拽留下的位置覆盖")
     print(f"已写入 data/layout.json: card = [{args.x}, {args.y}]   ({path.stat().st_size} 字节)")
     return 0
 
@@ -393,11 +405,13 @@ def cmd_overlay(args: argparse.Namespace) -> int:
         DATA_DIR,
         top_n=args.top,
         interval=args.interval,
-        click_through=not args.draggable,
+        # 只有显式 --draggable 才覆盖设置；不填就让 run() 读上次的选择
+        click_through=False if args.draggable else None,
         duration=args.duration,
         verbose=args.verbose,
         debug_dir=(CAPTURE_DIR / "fail") if args.save_fail else None,
         anchor=anchor,
+        tray=not args.no_tray,
     )
 
 
@@ -495,17 +509,20 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_watch)
 
     p = sub.add_parser("overlay", help="悬浮窗：贴在游戏画面上显示评分")
-    p.add_argument("--top", type=int, default=5)
+    p.add_argument("--top", type=int, default=None,
+                   help="显示前几名角色（不填则沿用托盘菜单里上次的设置）")
     p.add_argument("--interval", type=float, default=0.3,
                    help="两次检测的最小间隔秒数（默认 0.3）")
     p.add_argument("--draggable", action="store_true",
-                   help="可拖拽（默认鼠标穿透，点击直接落到游戏）")
+                   help="可拖拽（不填则沿用设置；托盘菜单里也能随时切换）")
+    p.add_argument("--no-tray", action="store_true",
+                   help="不挂任务栏小图标（默认挂上，右键有设置菜单）")
     p.add_argument("--duration", type=float, default=0.0, help="运行秒数，0 表示常驻")
     p.add_argument("--verbose", action="store_true", help="在控制台打印每次识别结果")
     p.add_argument("--save-fail", action="store_true",
                    help="识别失败时把画面存到 captures/fail/（排查版面问题用）")
     p.add_argument("--anchor", default=None,
-                   help='卡片左上角在窗口内的相对位置，如 0.72,0.50（默认读 layout.json）')
+                   help='卡片左上角在窗口内的相对位置，如 0.72,0.50（默认读设置/layout.json）')
     p.set_defaults(func=cmd_overlay)
 
     p = sub.add_parser("anchor", help="查看/修改浮层卡片的落点")
