@@ -36,16 +36,21 @@ class Rig:
         self.grabs = 0
         self.reads = 0
         self.pending = 0
+        self.settled = 0
         self.monitor = m.Monitor(
             None, [], WindowInfo(0, "test", 0, 0, 1280, 720), layout=None,
             settle=kwargs.get("settle", 0.01),
             recheck=kwargs.get("recheck", True),
             absent_after=kwargs.get("absent_after", 2),
             on_pending=self._on_pending,
+            on_settled=self._on_settled,
         )
 
     def _on_pending(self):
         self.pending += 1
+
+    def _on_settled(self):
+        self.settled += 1
 
     def grab(self, _rect):
         import numpy as np
@@ -102,9 +107,21 @@ def test_result_is_dropped_when_frame_changes_during_ocr(live):
     assert "丢弃" in rig.monitor.last_note
 
 
-def test_force_read_bypasses_the_unchanged_check(live):
+def test_force_read_bypasses_the_unchanged_check(live, monkeypatch):
     """F8 手动重读：画面没变也要再读一次。"""
-    rig = live([30])
+    import hsr_overlay.monitor as m
+
+    rig = live([30, 30, 30, 30, 30, 30])
+    data, relic = _tiny_game()
+    rig.monitor.data = data
+    panel = ParsedPanel(relic=relic, slot="1", set_name="测试套装", level=0)
+
+    def read(frame, _data, layout=None):
+        rig.reads += 1
+        return panel
+
+    monkeypatch.setattr(m, "read_panel", read)
+
     rig.monitor.poll()
     reads = rig.reads
     rig.monitor.poll()
@@ -120,6 +137,65 @@ def test_panel_absent_only_after_repeated_failures(live):
     assert rig.monitor.present is None
     rig.monitor.poll()
     assert rig.monitor.present is False
+
+
+# ---------------------------------------------------------------- 切换太快：丢弃，但别卡住
+
+
+def _static_panel(rig, monkeypatch):
+    """读面板换成「永远成功」，用来单独观察调度逻辑。"""
+    import hsr_overlay.monitor as m
+
+    data, relic = _tiny_game()
+    rig.monitor.data = data
+    panel = ParsedPanel(relic=relic, slot="1", set_name="测试套装", level=0)
+
+    def read(frame, _data, layout=None):
+        rig.reads += 1
+        return panel
+
+    monkeypatch.setattr(m, "read_panel", read)
+    return panel
+
+
+def test_discarded_frame_is_still_read_once_it_settles(live, monkeypatch):
+    """被丢弃的那一帧，画面稳住之后必须补读一次。
+
+    实机症状：连点翻页停下来后，卡片永远停在「识别中」。原因是丢弃分支把
+    `_sig` 更新成了最新帧，下一轮帧差于是说「没变化」，那件东西一次都没读过
+    就再也不会读了。丢弃 ≠ 放弃，欠的账要记着。
+    """
+    rig = live([30, 200, 200, 200, 200, 200])
+    _static_panel(rig, monkeypatch)
+
+    assert rig.monitor.poll() is None, "画面还在动，本轮丢弃"
+    assert rig.reads == 0, "画面没稳就去 OCR，白跑"
+    report = rig.monitor.poll()
+    assert report is not None, "画面已经稳住，这一件必须补读出来"
+
+
+def test_fast_flipping_reads_only_the_final_relic(live, monkeypatch):
+    """连点翻三页：中间几件直接丢弃，只读最后停住的那件。"""
+    rig = live([10, 20, 30, 40, 60, 60, 60])
+    _static_panel(rig, monkeypatch)
+
+    assert rig.monitor.poll() is None  # 第 1 页：还在动
+    assert rig.monitor.poll() is None  # 第 2 页：还在动
+    assert rig.reads == 0, "追不上的帧不要硬追"
+    assert rig.monitor.dropped == 2
+    assert rig.monitor.poll() is not None
+    assert rig.reads == 1, "只读最后停住的那一件"
+
+
+def test_pending_is_cleared_when_the_same_relic_comes_back(live, monkeypatch):
+    """A→B→A：最后回到 A，指纹与上一份报告相同，不出新结果也必须撤掉「识别中」。"""
+    rig = live([30, 30, 30, 60, 60, 60])
+    _static_panel(rig, monkeypatch)
+
+    assert rig.monitor.poll() is not None
+    assert rig.monitor.poll() is None, "同一件不该重复上报"
+    assert rig.settled >= 1, "没新结果也要通知 UI 结束 pending"
+    assert rig.monitor._dirty is False
 
 
 def test_continuous_motion_does_not_stay_pending_forever(live):
@@ -229,3 +305,13 @@ def test_two_relics_with_same_stats_are_not_confused(live, monkeypatch):
     again = rig.monitor.poll()
     assert again is not None, "换了套装就是另一件，必须重新上报"
     assert again.panel.set_name == "过客"
+
+
+def test_abort_round_releases_the_pending_debt(live):
+    """抓帧/OCR 抛错时也要结账，否则每轮都重试同一件失败的事，卡片永远灰着。"""
+    rig = live([10, 20, 30, 40])
+    assert rig.monitor.poll() is None
+    assert rig.monitor._dirty is True
+    rig.monitor.abort_round("识别异常：boom")
+    assert rig.monitor._dirty is False
+    assert "异常" in rig.monitor.last_note

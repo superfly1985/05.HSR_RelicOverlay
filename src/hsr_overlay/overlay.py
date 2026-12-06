@@ -427,6 +427,7 @@ class MonitorWorker(QThread):
     report = Signal(object)
     status = Signal(str)
     pending = Signal()   # 画面变了、结果还没出来 → 卡片要立刻标成「识别中」
+    settled = Signal()   # 这一轮读完了但没有新结果（指纹重复）→ 撤掉「识别中」
     absent = Signal(str)  # 连续读不出来 → 面板不在了，清掉旧数据
 
     def __init__(self, monitor: Monitor, interval: float = 0.3,
@@ -444,6 +445,7 @@ class MonitorWorker(QThread):
 
     def run(self) -> None:  # noqa: D102
         self.monitor.on_pending = self.pending.emit
+        self.monitor.on_settled = self.settled.emit
         while not self._stop.is_set():
             if self._paused.is_set():
                 self._wake.wait(0.3)
@@ -454,6 +456,7 @@ class MonitorWorker(QThread):
             try:
                 got = self.monitor.poll(force=force)
             except Exception as exc:  # noqa: BLE001 单帧失败不该终止整个监听
+                self.monitor.abort_round(f"识别异常：{exc}")
                 self.status.emit(f"识别异常：{exc}")
                 got = None
             if got is not None:
@@ -825,6 +828,7 @@ def run(data_dir: Path, top_n: int | None = None, interval: float = 0.3,
     worker.report.connect(card.show_report)
     worker.status.connect(card.show_status)
     worker.pending.connect(lambda: card.set_pending(True))
+    worker.settled.connect(lambda: card.set_pending(False))
     worker.absent.connect(card.show_absent)
     worker.start()
 

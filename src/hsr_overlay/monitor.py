@@ -11,6 +11,12 @@
    旧的」。检测到变化后等 settle 毫秒再看一眼，两次签名一致才 OCR。
 3. 识别后复核：OCR 那 300ms 里玩家可能又翻了一页。读完再比一次签名，变了整份丢弃。
 4. 指纹：同一件遗器只上报一次。
+
+第五层是「丢弃」而不是「追上」：
+    玩家连点翻页时，OCR 追不上是必然的——一轮 0.5s，一秒能翻三件。这里不试图
+    补齐中间那几件，而是**只读最后停住的那一帧**。所以被丢弃的帧必须记住「这件
+    还没读过」（`_dirty`），否则下一轮签名已经等于 `_sig`，会被当成「画面没动」，
+    卡片就永远停在「识别中」——实机上「切换太快卡住」就是这个 bug。
 """
 
 from __future__ import annotations
@@ -82,6 +88,8 @@ class Monitor:
         recheck: bool = True,
         absent_after: int = 2,
         on_pending: Callable[[], None] | None = None,
+        on_settled: Callable[[], None] | None = None,
+        drop_after: int = 3,
     ) -> None:
         self.data = data
         self.chars = list(chars)
@@ -115,10 +123,18 @@ class Monitor:
         # 画面变了但还没读出结果时通知 UI：此刻卡片上的数字已经不代表当前选中的
         # 那件遗器了，必须先标成「识别中」，否则用户会把旧分数当成新的。
         self.on_pending = on_pending
+        # 本轮读完了却没产出新报告（指纹重复）时通知 UI：可以把「识别中」撤掉了。
+        # 没有这个回调，去重命中就等于把卡片永久钉在「识别中」。
+        self.on_settled = on_settled
         # present: True=面板在，False=连续读不出来（视为不在场），None=还没判断
         self.present: bool | None = None
         self.fail_streak = 0
         self.unsettled = 0
+        # 「画面变过、但这一件还没读过」。翻页太快被丢弃的帧全靠这个标记保住，
+        # 否则下一轮帧差会说「没变化」而永远不读。
+        self._dirty = False
+        self.dropped = 0
+        self.drop_after = max(1, drop_after)
 
     # --- 内部 ---
 
@@ -212,8 +228,25 @@ class Monitor:
         if not force and not frame_changed(self._sig, cur, self.change_threshold):
             return None
         self._sig = cur
+        self._dirty = False
         panel, elapsed = self._read(frame)
         return self._finish(frame, panel, elapsed)
+
+    def _drop(self, note: str) -> None:
+        """整份丢弃本轮：画面还在动，读到的东西已经不代表当前选中。
+
+        关键点是不动 `_dirty`——这一件仍然「还没读过」。下一次画面稳住时，
+        帧差会说「没变化」，只有 `_dirty` 能提醒循环「还得读一次」。
+        """
+        self.unsettled += 1
+        self.dropped += 1
+        self.last_note = note
+        if self.unsettled >= self.drop_after:
+            # 连扔好几轮：不是「读不出来」，是玩家还在翻。停手，等画面静下来，
+            # 顺便清掉 dirty——否则慢速轮询会一直重试同一件事。
+            self.present = False
+            self._dirty = False
+            self.last_note = "画面持续变化，暂不识别"
 
     # --- 对外 ---
 
@@ -234,11 +267,19 @@ class Monitor:
 
         first = self._capture()
         sig = self._signature(first)
-        if not force and self._sig is not None and self._same(sig, self._sig):
+        # 「画面变了」和「上次没读完」必须分开问。连点翻页时上一轮多半因为还在动
+        # 被整份丢弃了，这一轮画面稳住、签名恰巧等于 `_sig`——只看帧差会判成
+        # 「没变化」，那件东西一次都不会被读，卡片就卡在「识别中」。
+        changed = force or self._sig is None or not self._same(sig, self._sig)
+        if not changed and not self._dirty:
             return None
-        self._sig = sig
-        if self.on_pending is not None:
-            self.on_pending()  # UI 立刻把旧数据标成过期，别让它冒充当前选中
+        if changed:
+            self._sig = sig
+            self._dirty = True
+            # 已经判定「画面持续变化/面板不在」时不再反复标「识别中」：
+            # 卡片刚被清成提示语，0.3 秒后再闪一次灰比一直灰着还难读。
+            if self.on_pending is not None and self.present is not False:
+                self.on_pending()  # UI 立刻把旧数据标成过期，别让它冒充当前选中
 
         frame_used, sig_stable = first, sig
         if self.settle > 0:
@@ -246,14 +287,9 @@ class Monitor:
             second = self._capture()
             sig2 = self._signature(second)
             if not self._same(sig, sig2):
-                # 还在动（翻页动画、角色跑动）。这次不出结果。
+                # 还在动（翻页动画、角色跑动）。这次不出结果，但记着欠一件没读。
                 self._sig = sig2
-                self.unsettled += 1
-                if self.unsettled >= 3:
-                    # 画面连续变化：不是「没打开面板」，是「读不出来」。
-                    # 不这么设的话，走路时卡片会永远停在「识别中」。
-                    self.present = False
-                    self.last_note = "画面持续变化，暂不识别"
+                self._drop("画面仍在变化，丢弃本轮")
                 return None
             frame_used, sig_stable = second, sig2
 
@@ -265,14 +301,26 @@ class Monitor:
                 # 识别这 300ms 里画面又变了：读到的可能是过渡帧，
                 # 也可能是玩家已经翻到下一件了——两种都不该显示。
                 self._sig = sig3
-                self.unsettled += 1
-                self.last_note = "识别期间画面又变了，已丢弃本次结果"
-                if self.unsettled >= 3:
-                    self.present = False
+                self._drop("识别期间画面又变了，已丢弃本次结果")
                 return None
             self._sig = sig3
 
-        return self._finish(frame_used, panel, elapsed)
+        report = self._finish(frame_used, panel, elapsed)
+        if report is not None:
+            self._dirty = False
+            self.unsettled = 0
+            return report
+        if panel.relic is not None:
+            # 读全了但指纹重复：这一轮到此为止，让 UI 把「识别中」撤回，
+            # 卡片继续显示同一件的已有结果。
+            self._dirty = False
+            self.unsettled = 0
+            if self.on_settled is not None:
+                self.on_settled()
+            return None
+        # 没读全：保持待读，下一轮再试；连败到 absent_after 由 present=False 兜底。
+        self._dirty = self.fail_streak < self.absent_after
+        return None
 
     def _blank_mask(self, frame) -> None:
         """把浮层占的那块涂黑（只在亲和性没设上时才会挂上）。"""
@@ -301,7 +349,22 @@ class Monitor:
             raise ValueError(f"无法读取图片：{path}")
         return self._poll_frame(image)
 
+    def abort_round(self, note: str) -> None:
+        """本轮异常退出（抓帧失败、OCR 抛错）：结账，别让「识别中」挂死。
+
+        异常多半是持续性的——游戏被关掉、截图接口失效。不清 `_dirty` 的话每轮都
+        重试同一件失败的事，卡片也永远停在灰状态；清掉并计入丢弃，连着几次就退回
+        「面板不在」的提示，用户至少知道出事了。
+        """
+        self._dirty = False
+        self.last_note = note
+        self.unsettled += 1
+        if self.unsettled >= self.drop_after:
+            self.present = False
+
     def reset(self) -> None:
         """清空去重状态，下一件同样的遗器也会重新上报。"""
         self._sig = None
         self._key = None
+        self._dirty = False
+        self.unsettled = 0
