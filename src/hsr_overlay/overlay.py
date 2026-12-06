@@ -849,7 +849,8 @@ def run(data_dir: Path, top_n: int | None = None, interval: float = 0.3,
     # 症状是「部位 2 没有主词条 CriticalChanceBase」这类莫名其妙的校验失败。
     mask = None if overlay.capture_excluded else overlay.screen_rect
     monitor = Monitor(data, chars.values(), win, layout=layout, top_n=top_n,
-                      debug_dir=debug_dir, mask_rect=mask, page_gate=page_gate)
+                      debug_dir=debug_dir, mask_rect=mask, page_gate=page_gate,
+                      gate_template=data_dir / "gate_tab.png")
     worker = MonitorWorker(monitor, interval=interval, verbose=verbose)
     worker.report.connect(card.show_report)
     worker.status.connect(card.show_status)

@@ -16,6 +16,8 @@ release/
 data/*
 !data/README.md
 !data/layout.json
+# 「遗器」两字的字形模板：门控就靠它区分背包-遗器页与光锥/材料页，必须入库
+!data/gate_tab.png
 # settings.json（界面偏好）故意不入库：每台机器的口味不同
 captures/
 debug/

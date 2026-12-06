@@ -339,6 +339,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     monitor = Monitor(
         data, chars.values(), win, layout=load_layout(DATA_DIR), top_n=args.top,
         debug_dir=(CAPTURE_DIR / "fail") if getattr(args, "save_fail", False) else None,
+        gate_template=DATA_DIR / "gate_tab.png",
     )
     print("监听中：在游戏里翻遗器，每识别到新的一件就打印分数。Ctrl+C 结束。")
     print("-" * 60)

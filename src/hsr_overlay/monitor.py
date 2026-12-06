@@ -34,6 +34,7 @@ from .gate import (
     SAME_TOLERANCE_FULL,
     SAME_TOLERANCE_MOTION,
     in_relic_bag,
+    load_template,
     region_signatures,
     signature_diff,
 )
@@ -101,6 +102,8 @@ class Monitor:
         on_settled: Callable[[], None] | None = None,
         drop_after: int = 3,
         page_gate: bool = True,
+        gate_template=None,
+        gate_miss_after: int = 3,
     ) -> None:
         self.data = data
         self.chars = list(chars)
@@ -155,6 +158,16 @@ class Monitor:
         # 页面门控：左上角「背包」图标不在就直接返回，一次 OCR 都不跑。
         # 关掉它等于回到「靠识别失败来判断页面」的老行为，留作兜底开关。
         self.page_gate = page_gate
+        # 门控的字形模板（data/gate_tab.png）。传路径就现取，传数组直接用（测试），
+        # 都没有时只有颜色判据：更粗，但不会因为缺文件把玩家挡在门外。
+        if gate_template is not None and not hasattr(gate_template, "shape"):
+            gate_template = load_template(gate_template)
+        self.gate_template = gate_template
+        # 门控要连续「不在」这么多轮才算真的离开了页面。
+        # 不防抖的话，鼠标滑过左上角把图标压暗一帧，就会被判成「离开」→ 清卡片 →
+        # 光标移开又判「回来」→ 重读一次：一次没换件的鼠标移动换来一次重识别。
+        self.gate_miss_after = max(1, gate_miss_after)
+        self._gate_miss = 0
         # 「画面变过、但这一件还没读过」。翻页太快被丢弃的帧全靠这个标记保住，
         # 否则下一轮帧差会说「没变化」而永远不读。
         self._dirty = False
@@ -311,12 +324,18 @@ class Monitor:
         # 数量级（一次颜色统计 vs 一次 245ms 的 OCR），也是站在地图或战斗里时
         # 日志不再刷屏「面板不在」的原因。
         if not force and not self._in_page(first):
+            self._gate_miss += 1
+            if self._gate_miss < self.gate_miss_after:
+                return None  # 抖一下不算离开：不清卡片、不动签名
             self.present = False
             self.last_note = "不在背包/遗器页"
-            # 清掉签名：回到遗器页时哪怕这件和上次那件一模一样，也要重新读一遍。
-            self._sig = None
-            self._dirty = False
+            # 关键：**不清签名**。清掉的话，回到页面那一刻 `_sig is None` 会被
+            # 当成「画面变了」，于是同一件遗器、光标刚从图标上挪开，也要重识别
+            # 一遍——这就是「鼠标经过特征区域触发重新识别」的来源。
+            # 只记一笔欠读：真离开过页面（卡片已被清空），回来时补读一次就够。
+            self._dirty = True
             return None
+        self._gate_miss = 0
 
         sig = self._signature(first)
         # 「画面变了」和「上次没读完」必须分开问。连点翻页时上一轮多半因为还在动
@@ -379,7 +398,7 @@ class Monitor:
         if not self.page_gate or self.layout is None:
             return True
         box = self.layout.gate_box(frame.shape)
-        return in_relic_bag(frame, box)
+        return in_relic_bag(frame, box, self.gate_template)
 
     def _blank_mask(self, frame) -> None:
         """把浮层占的那块涂黑（只在亲和性没设上时才会挂上）。"""
@@ -427,3 +446,4 @@ class Monitor:
         self._key = None
         self._dirty = False
         self.unsettled = 0
+        self._gate_miss = 0

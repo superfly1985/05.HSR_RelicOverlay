@@ -14,21 +14,39 @@
 
     | 判据 | 看哪里 | 回答的问题 |
     |---|---|---|
-    | `in_relic_bag` | 左上角「背包」标签图标 | 现在这个页面值不值得识别 |
+    | `in_relic_bag` | 左上角「背包」图标 + 「背包」「遗器」两行字 | 现在这个页面值不值得识别 |
     | `region_signatures` | 只有文字列（词条名/数值/套装名/标题/部位） | 这件遗器换了没有 |
 
 门控方向必须**宽松**：判「不在」是硬闸门（一次都不识别），判「在」只是多花
-一次 OCR。所以阈值取低、只在极小的固定区域上取样，避免因为 UI 主题或亮度
+一次 OCR。所以阈值取低、只用极小的固定区域上取样，避免因为 UI 主题或亮度
 差异把玩家挡在门外。真误判了还有托盘里的开关兜底。
+
+为什么从「只数图标里的米黄像素」改成「图标 + 两行字」：
+    图标是实心色块，**亮度一变占比就变**。鼠标滑过左上角、光标压住图标、
+    悬停把标签提亮，都会让米黄占比掉下去 → 判「不在」→ 光标移开又判「在」。
+    于是一次没换件的鼠标移动就换来一次重识别（实机反馈正是这个）。
+    「遗器」两个字的**字形**跟亮度无关：实测整块 +18/−18 灰度相关度仍是
+    1.000，光标准确压在图标上也是 1.000，压在字上 0.62，换成别的两字文案
+    才掉到 0.44。所以真正的判据是有没有这个字形，米黄占比只当粗筛。
 """
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Sequence
 
 AMBER_LO = (10, 40, 120)   # 背包图标的米黄：色相偏橙、有一定饱和度、足够亮
 AMBER_HI = (45, 255, 255)
-GATE_MIN_RATIO = 0.35      # 实测背包页该区域米黄占比 ≈ 0.67，留一倍余量
+# 合并区（图标 + 背包 + 遗器，141×71px @2560）里米黄的占比下限。
+# 实测：正常页 0.242，光标压住图标 0.145，空白左角 0.000。
+GATE_AMBER_MIN = 0.08
+# 「遗器」两字的模板相关度下限。实测：同页 1.000（±18 灰度、光标压图标都不变），
+# 光标压住文字 0.621，换成「详情」这种异字 0.439。
+GATE_TEMPLATE_MIN = 0.55
+# 相对参考分辨率的缩放档：UI 会随分辨率整体缩放，字形尺寸也跟着变。
+GATE_SCALES = (0.88, 0.94, 1.0, 1.06, 1.12)
+# 模板是在这个宽度下截的（data/gate_tab.png）。别的分辨率按比例缩放后再匹配。
+TEMPLATE_REF_WIDTH = 2560.0
 
 MOTION_HEIGHT = 56         # 每块签名的高度：词条行字高约 20px，56 能留住一行的起伏
 SIG_DELTA = 30             # 单个像素算「显著变化」的灰度门槛；抗锯齿抖动到不了这里
@@ -45,24 +63,85 @@ def _hsv(frame):
     return cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
 
 
-def in_relic_bag(frame: Sequence, box: tuple[int, int, int, int] | None) -> bool:
-    """左上角那块「背包」图标是不是在。
+def load_template(path: str | Path | None):
+    """读「遗器」两字的灰度模板。缺失或读不出来返回 None → 退回纯颜色判据。
 
-    只取图标本体所在的小方块，数米黄色像素的占比——图标是实心米黄、占该方块
-    六成以上，而战斗/地图/对话界面这里是空的或纯背景。不做模板匹配的原因：
-    图标随 UI 缩放会变尺寸，多尺度模板既慢又容易在相似形状上饱和（实测
-    `TM_CCORR_NORMED` 加掩码在所有截图上都给出 1.000，完全没有区分度）。
+    为什么要落盘成文件而不是代码里写字形：字形是实机截屏里截出来的，任何
+    「用字体渲染再对比」的做法都要跟游戏的字体、字重、描边逐一对齐，反而更脆。
     """
-    if box is None:
-        return True  # 没配门控区 = 不门控
+    if path is None:
+        return None
+    try:
+        import cv2  # noqa: PLC0415
+        import numpy as np  # noqa: PLC0415
+
+        p = Path(path)
+        if not p.is_file():
+            return None
+        buf = np.fromfile(str(p), dtype=np.uint8)  # 兼容中文路径
+        img = cv2.imdecode(buf, cv2.IMREAD_GRAYSCALE)
+        return img if img is not None and img.size else None
+    except Exception:  # noqa: BLE001 模板坏了不该让整个浮层起不来
+        return None
+
+
+def _amber_ratio(frame, box: tuple[int, int, int, int]) -> float:
     import cv2  # noqa: PLC0415
 
     x0, y0, x1, y1 = box
     patch = frame[y0:y1, x0:x1]
     if patch.size == 0:
-        return True  # 区域越界（窗口被缩得很小）→ 不要因此挡住识别
-    amber = cv2.inRange(_hsv(patch), AMBER_LO, AMBER_HI)
-    return float(amber.mean()) / 255.0 >= GATE_MIN_RATIO
+        return 1.0  # 区域越界（窗口被缩得很小）→ 不要因此挡住识别
+    return float(cv2.inRange(_hsv(patch), AMBER_LO, AMBER_HI).mean()) / 255.0
+
+
+def _text_score(frame, box: tuple[int, int, int, int], template) -> float:
+    """「遗器」字形在框内的最高相关度（多尺度，缩放从整帧宽度推出来）。"""
+    import cv2  # noqa: PLC0415
+
+    if template is None:
+        return 1.0
+    x0, y0, x1, y1 = box
+    patch = frame[y0:y1, x0:x1]
+    if patch.size == 0:
+        return 1.0
+    gray = patch if patch.ndim == 2 else cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+    # 缩放档按**整帧宽度**推：UI 随分辨率整体缩放，字形尺寸跟帧宽成比例，
+    # 跟这个门控框的宽度无关（框宽只有 140px，用它算出来的比例没有意义）。
+    base = frame.shape[1] / TEMPLATE_REF_WIDTH if TEMPLATE_REF_WIDTH else 1.0
+    best = -1.0
+    for factor in GATE_SCALES:
+        scale = base * factor
+        size = (max(8, int(round(template.shape[1] * scale))),
+                max(8, int(round(template.shape[0] * scale))))
+        if size[0] > gray.shape[1] or size[1] > gray.shape[0]:
+            continue
+        tpl = cv2.resize(template, size, interpolation=cv2.INTER_AREA)
+        score = float(cv2.matchTemplate(gray, tpl, cv2.TM_CCOEFF_NORMED).max())
+        best = max(best, score)
+    return best
+
+
+def in_relic_bag(frame: Sequence, box: tuple[int, int, int, int] | None, template=None) -> bool:
+    """左上角那块「背包 + 遗器」是不是在。
+
+    两道判据取「与」：
+
+    1. 米黄占比 —— 粗筛。图标是实心米黄，战斗/地图/对话界面这里是空的或纯背景。
+    2. 「遗器」字形相关度 —— 真正的判据。它回答的不是「有没有亮色」，而是
+       「这一行字是不是遗器」：所以光锥/材料页会被挡在外面（异字 0.44），而
+       光标压住图标、悬停把标签提亮都不会误判（0.62~1.00）。
+
+    不做多尺度全图模板匹配：图标随 UI 缩放会变尺寸，在相似形状上 `TM_CCORR_NORMED`
+    实测在所有截图上都给 1.000，没有区分度。字形模板只在固定的小框内、按整帧
+    宽度推出来的几档尺度上匹配，既快又不会饱和。
+    """
+    if box is None:
+        return True  # 没配门控区 = 不门控
+    if _amber_ratio(frame, box) < GATE_AMBER_MIN:
+        return False
+    return _text_score(frame, box, template) >= GATE_TEMPLATE_MIN
+
 
 
 def region_signatures(
