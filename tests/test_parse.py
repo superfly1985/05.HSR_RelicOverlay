@@ -22,6 +22,7 @@ DATA = GameData(
         "SpeedDelta": RollSpec(2.0, 0.3),
     },
     main_affixes={
+        "2": {"AttackDelta": {"base": 56.448, "step": 5.2922}},
         "3": {
             "CriticalChanceBase": {"base": 0.05184, "step": 0.018144},
             "CriticalDamageBase": {"base": 0.10368, "step": 0.036288},
@@ -177,3 +178,34 @@ def test_subs_keep_screen_order():
         "SpeedDelta",
         "AttackDelta",
     ]
+
+
+def test_main_stat_chosen_by_validation_not_position():
+    """主词条行被判得更靠下时，仍应按 (部位,等级) 反校验选出正确的主词条。
+
+    实机日志里反复出现「部位 2 没有主词条 HPAddedRatio」：手部的主词条只能是
+    攻击力，说明当时把上面那条生命值副词条当成了主词条。
+    """
+    lines = [
+        line("手部", y=0.03),
+        line("等级 +0", y=0.06),
+        line("生命值 3.4%", y=0.10),
+        line("攻击力 56", y=0.14, h=0.026),
+    ]
+    panel = build_relic(lines, DATA)
+    assert panel.relic is not None
+    assert panel.relic.main_key == "AttackDelta"
+    assert panel.relic.main_value == pytest.approx(56.448)
+
+
+def test_no_main_candidate_still_refuses():
+    """没有任何一行能通过反校验时必须拒绝出分，不能硬凑一个。"""
+    lines = [
+        line("手部", y=0.03),
+        line("等级 +0", y=0.06),
+        line("生命值 3.4%", y=0.10),
+        line("暴击率 6.5%", y=0.14),
+    ]
+    panel = build_relic(lines, DATA)
+    assert panel.relic is None
+    assert any("主词条" in w for w in panel.warnings)

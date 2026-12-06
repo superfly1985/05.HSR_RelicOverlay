@@ -279,7 +279,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
         return 1
 
     monitor = Monitor(
-        data, chars.values(), win, layout=load_layout(DATA_DIR), top_n=args.top
+        data, chars.values(), win, layout=load_layout(DATA_DIR), top_n=args.top,
+        debug_dir=(CAPTURE_DIR / "fail") if getattr(args, "save_fail", False) else None,
     )
     print("监听中：在游戏里翻遗器，每识别到新的一件就打印分数。Ctrl+C 结束。")
     print("-" * 60)
@@ -330,6 +331,7 @@ def cmd_overlay(args: argparse.Namespace) -> int:
         click_through=not args.draggable,
         duration=args.duration,
         verbose=args.verbose,
+        debug_dir=(CAPTURE_DIR / "fail") if args.save_fail else None,
     )
 
 
@@ -423,6 +425,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--verbose", action="store_true", help="打印识别未完成的提示")
     p.add_argument("--duration", type=float, default=0.0,
                    help="运行秒数，0 表示一直跑到 Ctrl+C")
+    p.add_argument("--save-fail", action="store_true",
+                   help="识别失败时把画面存到 captures/fail/（排查版面问题用）")
     p.set_defaults(func=cmd_watch)
 
     p = sub.add_parser("overlay", help="悬浮窗：贴在游戏画面上显示评分")
@@ -433,6 +437,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="可拖拽（默认鼠标穿透，点击直接落到游戏）")
     p.add_argument("--duration", type=float, default=0.0, help="运行秒数，0 表示常驻")
     p.add_argument("--verbose", action="store_true", help="在控制台打印每次识别结果")
+    p.add_argument("--save-fail", action="store_true",
+                   help="识别失败时把画面存到 captures/fail/（排查版面问题用）")
     p.set_defaults(func=cmd_overlay)
 
     p = sub.add_parser("capture", help="保存游戏窗口截图（版面校准用）")

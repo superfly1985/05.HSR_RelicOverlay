@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Iterable, Sequence
 
 from .capture import WindowInfo, grab
@@ -71,6 +72,8 @@ class Monitor:
         *,
         top_n: int = 5,
         change_threshold: float = 1.5,
+        debug_dir=None,
+        max_debug_frames: int = 12,
     ) -> None:
         self.data = data
         self.chars = list(chars)
@@ -78,6 +81,11 @@ class Monitor:
         self.layout = layout
         self.top_n = top_n
         self.change_threshold = change_threshold
+        # 识别失败时把「OCR 实际看到的画面」存下来，这是唯一能定位版面错位的证据。
+        # 不存的话只能看到「未识别到部位」这种告警，没法判断是界面换了还是识别坏了。
+        self.debug_dir = debug_dir
+        self.max_debug_frames = max_debug_frames
+        self.saved_frames = 0
 
         self._sig = None
         self._key = None
@@ -86,6 +94,24 @@ class Monitor:
         self.last_note = ""
 
     # --- 内部 ---
+
+    def _save_fail(self, frame, panel: ParsedPanel) -> None:
+        """留存识别失败的画面（裁剪到面板区域，即 OCR 真正读的那块）。"""
+        if self.debug_dir is None or self.saved_frames >= self.max_debug_frames:
+            return
+        from .locate import save_image  # noqa: PLC0415
+
+        self.saved_frames += 1
+        stem = f"fail_{self.saved_frames:02d}"
+        try:
+            view = crop(frame, self._crop_box(frame))
+            path = save_image(view, Path(self.debug_dir) / f"{stem}.png")
+            note = "; ".join(panel.warnings) or "未识别到完整遗器"
+            Path(self.debug_dir, f"{stem}.txt").write_text(note, encoding="utf-8")
+        except Exception:  # noqa: BLE001 调试留存失败不能影响主流程
+            return
+        self.last_note += f"（已存 {path.name}）"
+
 
     def _crop_box(self, frame=None):
         if self.layout is None:
@@ -104,6 +130,7 @@ class Monitor:
         if panel.relic is None:
             self.failures += 1
             self.last_note = "；".join(panel.warnings) or "未识别到完整遗器"
+            self._save_fail(frame, panel)
             return None
 
         key = fingerprint(panel.relic)

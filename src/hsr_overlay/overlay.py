@@ -383,7 +383,7 @@ class Overlay(QWidget):
 
 def run(data_dir: Path, top_n: int = 5, interval: float = 0.3,
         click_through: bool = True, duration: float = 0.0,
-        verbose: bool = False) -> int:
+        verbose: bool = False, debug_dir: Path | None = None) -> int:
     """启动浮层。返回退出码。"""
     from .cli import load_chars
     from .game_data import load_game_data
@@ -405,7 +405,8 @@ def run(data_dir: Path, top_n: int = 5, interval: float = 0.3,
     card.show_status("打开遗器详情，自动显示评分")
 
     overlay = Overlay(card, win, click_through=click_through)
-    monitor = Monitor(data, chars.values(), win, layout=layout, top_n=top_n)
+    monitor = Monitor(data, chars.values(), win, layout=layout, top_n=top_n,
+                      debug_dir=debug_dir)
     worker = MonitorWorker(monitor, interval=interval, verbose=verbose)
     worker.report.connect(card.show_report)
     worker.status.connect(card.show_status)

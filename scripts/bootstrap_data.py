@@ -40,6 +40,17 @@ def read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def normalize_char_name(name: str) -> str:
+    """把游戏数据表里的占位符名字换成可显示的称呼。
+
+    开拓者（8001~8010，七种命途形态）在表里写作 {NICKNAME}，因为名字由玩家
+    自定义。原样输出的话评分榜会出现「top1 = {NICKNAME}」，看不出是谁。
+    """
+    if not name or "{" in name:
+        return "开拓者"
+    return name
+
+
 def git_head(repo: Path) -> str:
     try:
         out = subprocess.run(
@@ -85,7 +96,10 @@ def build(data_cn: Path, srs_dir: Path) -> dict[str, object]:
         }
 
     # --- 角色 ID -> 名字 ---
-    char_names = {str(c["id"]): c["name"] for c in characters.values()}
+    # 8001~8010 是开拓者的各个命途形态，游戏数据表里名字是占位符 {NICKNAME}
+    # （玩家可以自定义主角名），直接用会出现「top1 = {NICKNAME}」这种输出。
+    char_names = {str(c["id"]): normalize_char_name(c["name"])
+                  for c in characters.values()}
 
     # --- 词条显示名（OCR 反查用） ---
     affix_keys = set(stat_rolls) | {p for s in main_affixes.values() for p in s}

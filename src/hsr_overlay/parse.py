@@ -251,11 +251,12 @@ def pick_cluster(clusters: list[list[AffixHit]]) -> list[AffixHit]:
 
 
 def split_main_sub(hits: list[AffixHit]) -> tuple[AffixHit | None, list[AffixHit]]:
-    """区分主词条与副词条。
+    """按位置区分主副：最上面那一行视为主词条，其余按屏上顺序排列。
 
-    判据是**位置**不是字号：真实 UI 里主词条字号只比副词条大 0.004（归一化后），
-    和 OCR 框高的噪声同量级，靠字号判会翻车。而主词条永远在副词条之上，
-    所以取最靠上的那一行为主词条，其余按屏上顺序排列。
+    仅作为**兜底判据**使用（见 choose_main）。真实 UI 里主词条字号只比副词条大
+    0.004（归一化后），和 OCR 框高的噪声同量级，靠字号判会翻车；位置判据本身
+    是对的，但它有个前提——主词条那一行必须被 OCR 认出来、并且框的位置在上方。
+    实测这个前提经常不成立，所以真正的主词条是靠反校验选出来的。
     """
     if not hits:
         return None, []
@@ -263,6 +264,34 @@ def split_main_sub(hits: list[AffixHit]) -> tuple[AffixHit | None, list[AffixHit
         return hits[0], []
     ordered = sorted(hits, key=lambda h: (h.line.cy, h.line.x))
     return ordered[0], ordered[1:]
+
+
+def choose_main(
+    ordered: list[AffixHit],
+    slot: str | None,
+    level: int | None,
+    data: GameData,
+) -> tuple[AffixHit | None, float | None]:
+    """从词条行中挑出真正的主词条，并用 (部位, 等级) 反校验其数值。
+
+    为什么不能只认「最上面一行」：主词条行的 OCR 会失败或被拆成碎片（合并后
+    匹配不上词条正则），也可能某个副词条框被判得更靠上。这时按位置取就会把
+    副词条当主词条，`match_main` 随即报「部位 2 没有主词条 HPAddedRatio」，
+    用户看到的是「这件没反应」。
+
+    改为从上往下逐个试：主词条必须同时满足「是该部位的合法主词条键」和
+    「数值等于该等级下的主词条值」两个条件，这比位置判据强得多。取第一个
+    通过的，天然保留了「主词条在上」这个先验（最靠上的合格者优先）。
+    """
+    if not ordered or slot is None or level is None:
+        return None, None
+    for hit in ordered:
+        try:
+            value = data.match_main(slot, level, hit.prop, hit.value)
+        except (SnapError, KeyError):
+            continue
+        return hit, value
+    return None, None
 
 
 def infer_panel_box(hits: list[AffixHit], margin: float = 0.06) -> tuple[float, float] | None:
@@ -309,6 +338,15 @@ def build_relic(
 
     main_hit, sub_hits = split_main_sub(cluster)
 
+    # 位置判据只是初值：真正的主词条用 (部位, 等级) 反校验从上往下选出来。
+    # 位置判据在「主词条行 OCR 失败」或「某个副词条框被判得更靠上」时会指错行。
+    ordered = sorted(cluster, key=lambda h: (h.line.cy, h.line.x))
+    picked_hit, picked_value = choose_main(ordered, panel.slot, panel.level, data)
+    if picked_hit is not None:
+        main_hit = picked_hit
+        sub_hits = [h for h in ordered if h is not picked_hit]
+    main_value: float | None = picked_value
+
     for line in scope:
         text = normalize(line.text)
         if any(mark in text for mark in LOCKED_MARK):
@@ -324,12 +362,17 @@ def build_relic(
     if panel.slot is None or panel.level is None or main_hit is None:
         return panel
 
-    # 主词条：部位 1/2 固定，其余用 (部位, 词条, 等级) 反校验数值
-    try:
-        main_value = data.match_main(panel.slot, panel.level, main_hit.prop, main_hit.value)
-    except (SnapError, KeyError) as exc:
-        panel.warnings.append(f"主词条校验失败：{exc}")
-        return panel
+    # 主词条：部位 1/2 固定，其余用 (部位, 词条, 等级) 反校验数值。
+    # 若 choose_main 已经把值选出来了就直接用；否则说明没有任何候选通过反校验，
+    # 此时用位置判据选出的那一行再算一次，只为给出可读的告警。
+    if main_value is None:
+        try:
+            main_value = data.match_main(
+                panel.slot, panel.level, main_hit.prop, main_hit.value
+            )
+        except (SnapError, KeyError) as exc:
+            panel.warnings.append(f"主词条校验失败：{exc}")
+            return panel
     panel.main = SnapResult(
         prop=main_hit.prop, raw=main_hit.value, value=main_value,
         count=0, boost=0, error=abs(main_hit.value - main_value),
