@@ -94,6 +94,10 @@ def _tier_color(ratio: float) -> QColor:
 class ReportCard(QWidget):
     """自绘卡片。没有数据时显示等待状态，而不是空白窗口。"""
 
+    # 内容高度随数据变化（副词条条数、Top N 行数），外层窗口必须跟着改尺寸，
+    # 否则超出部分会被窗口边界裁掉。
+    size_changed = Signal(int)
+
     def __init__(self) -> None:
         super().__init__()
         self.report: RelicReport | None = None
@@ -109,12 +113,15 @@ class ReportCard(QWidget):
         self.report = report
         self.status = ""
         self.setFixedHeight(self._measure())
+        self.size_changed.emit(self.height())
         self.update()
 
     def show_status(self, text: str) -> None:
+        was_idle = self.report is None
         self.status = text
-        if self.report is None:
+        if was_idle:
             self.setFixedHeight(84)
+            self.size_changed.emit(self.height())
         self.update()
 
     def _measure(self) -> int:
@@ -285,7 +292,8 @@ class MonitorWorker(QThread):
 
 
 class Overlay(QWidget):
-    def __init__(self, card: ReportCard, win: WindowInfo, click_through: bool = True):
+    def __init__(self, card: ReportCard, win: WindowInfo, click_through: bool = True,
+                 visible: bool = True):
         super().__init__()
         self.win = win
         self._click_through = click_through
@@ -300,10 +308,15 @@ class Overlay(QWidget):
 
         card.setParent(self)
         card.setFixedWidth(CARD_W)
+        card.move(0, 0)
         self.card = card
-        self.resize(CARD_W, 132)
+        # 尺寸必须跟卡片对齐，不能写死：卡片高度由数据决定
+        self.resize(CARD_W, card.height())
+        card.size_changed.connect(self._sync_height)
+
         self._apply_position()
-        self.show()
+        if visible:
+            self.show()
 
         hwnd = int(self.winId())
         exclude_from_capture(hwnd)
@@ -316,6 +329,18 @@ class Overlay(QWidget):
         self._follow = QTimer(self)
         self._follow.timeout.connect(self._track)
         self._follow.start(200)
+
+    # --- 尺寸 ---
+
+    def _sync_height(self, height: int) -> None:
+        """卡片内容变高/变矮时同步外层窗口。
+
+        自绘控件的高度由数据决定，而父窗口尺寸不会自动跟随子控件，
+        不同步的话多出来的内容会被窗口边界直接裁掉（表现为卡片下半截消失）。
+        """
+        self.card.move(0, 0)
+        self.card.resize(CARD_W, height)
+        self.resize(CARD_W, height)
 
     # --- 位置 ---
 
