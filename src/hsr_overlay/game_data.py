@@ -18,7 +18,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Mapping
 
-from .models import AffixInfo, RollSpec
+from .models import AffixInfo, RollSpec, SetRecommend
 
 
 class SnapError(ValueError):
@@ -56,6 +56,8 @@ class GameData:
         characters: Mapping[str, str],
         relic_sets: Mapping[str, str],
         meta: Mapping[str, object] | None = None,
+        recommend: Mapping[str, SetRecommend] | None = None,
+        recommend_meta: Mapping[str, object] | None = None,
     ) -> None:
         self.rolls = dict(rolls)
         self.main_affixes = {s: dict(v) for s, v in main_affixes.items()}
@@ -63,6 +65,44 @@ class GameData:
         self.characters = dict(characters)
         self.relic_sets = dict(relic_sets)
         self.meta = dict(meta or {})
+        # 角色推荐套装。缺失（老数据 / 单测手搓数据）时为空：全部不否决，
+        # 行为与「没有这个功能」完全一致，不会因为没数据把榜清空。
+        self.recommend = dict(recommend or {})
+        self.recommend_meta = dict(recommend_meta or {})
+
+    # --- 推荐套装 ---
+
+    def set_recommended(self, char_id: str, slot: str, set_id: str | int) -> bool | None:
+        """这件遗器的套装，对该角色是不是「推荐」。
+
+        返回三态，因为「不推荐」和「判不了」必须分开：
+            True   明确在推荐列表里
+            False  明确不在推荐列表里 → 否决
+            None   没有依据（新角色没数据 / 套装名没读到 / 套装比快照新）→
+                   放行，但面板会标 `?` 说明这一道没校验
+
+        「判不了」一律放行：误杀一件好遗器（用户会照着分丢掉它）比多显示一个
+        不该出现的角色严重得多。
+
+        外圈（1~4）比 cavern 列表，内圈（5~6）比 planar 列表，不能混。
+        """
+        rec = self.recommend.get(str(char_id))
+        if rec is None:
+            return None
+        if not set_id:
+            return None
+        try:
+            sid = int(set_id)
+        except (TypeError, ValueError):
+            return None
+        if str(slot) in ("1", "2", "3", "4"):
+            pool, ceiling = rec.cavern, int(self.recommend_meta.get("max_cavern_id", 0))
+        else:
+            pool, ceiling = rec.planar, int(self.recommend_meta.get("max_planar_id", 0))
+        if sid > ceiling:
+            # 快照之后新增的套装：表里不可能有，判不了，不能因此否决
+            return None
+        return sid in pool
 
     # --- 主词条 ---
 
@@ -217,6 +257,19 @@ def load_game_data(data_dir: str | Path) -> GameData:
     meta_path = d / "meta.json"
     meta = _load(meta_path) if meta_path.is_file() else {}
 
+    # 推荐套装是可选文件：没有它也能跑（全部不否决），只是少了套装这一道。
+    recommend: dict[str, SetRecommend] = {}
+    recommend_meta: dict[str, object] = {}
+    rec_path = d / "relic_recommend.json"
+    if rec_path.is_file():
+        raw = _load(rec_path)
+        recommend_meta = dict(raw.get("meta", {}))
+        for cid, row in raw.get("characters", {}).items():
+            recommend[str(cid)] = SetRecommend(
+                cavern=frozenset(int(x) for x in row.get("sets", [])),
+                planar=frozenset(int(x) for x in row.get("planar", [])),
+            )
+
     return GameData(
         rolls=rolls,
         main_affixes=_load(d / "main_affixes.json"),
@@ -224,4 +277,6 @@ def load_game_data(data_dir: str | Path) -> GameData:
         characters=_load(d / "characters.json"),
         relic_sets=_load(d / "relic_sets.json"),
         meta=meta,
+        recommend=recommend,
+        recommend_meta=recommend_meta,
     )

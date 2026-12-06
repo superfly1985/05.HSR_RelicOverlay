@@ -74,7 +74,8 @@ def fit_line(b) -> str:
     return f"{b.hits}项 主{main}  {marks}  {score}"
 
 
-def print_result(panel, data: GameData, top: list, checks: str | None) -> None:
+def print_result(panel, data: GameData, top: list, checks: str | None,
+                 vetoed: list | None = None) -> None:
     relic = panel.relic
     assert relic is not None
     title = f"{slot_name(relic.slot)} · {panel.set_name or '未知套装'} · +{relic.level}"
@@ -102,9 +103,14 @@ def print_result(panel, data: GameData, top: list, checks: str | None) -> None:
     for w in panel.warnings:
         print(f"  ! {w}")
 
-    print("\n  角色适配（按满级上界排序）")
+    note = f"（已排除 {len(vetoed)} 个不推荐角色）" if vetoed else ""
+    print(f"\n  角色适配（按满级上界排序）{note}")
+    if not top:
+        print("  — 没有角色推荐这件（套装或主词条都不匹配）")
     for i, b in enumerate(top, 1):
-        print(f"  {i}. {b.name:<10} {fit_line(b)}")
+        # ? = 套装这一道没校验（推荐表没覆盖这个角色，或套装比表新）
+        flag = "" if b.set_checked else " ?"
+        print(f"  {i}. {b.name:<10}{flag} {fit_line(b)}")
 
 
 # ---------------------------------------------------------------- 子命令
@@ -151,6 +157,21 @@ def cmd_doctor(_: argparse.Namespace) -> int:
         "\n版面: " + ("已校准 " + str(layout) if layout.is_file()
                      else "未校准，对整帧 OCR（可用 capture --grid 量取后写入 layout.json）")
     )
+
+    # 推荐表决定「角色适配」里谁该被否决。缺了不会报错（全部放行），
+    # 但覆盖率直接决定筛选效果，所以要把它当成一项体检指标打出来。
+    rec_path = DATA_DIR / "relic_recommend.json"
+    if rec_path.is_file():
+        rec = json.loads(rec_path.read_text(encoding="utf-8"))
+        rm = rec.get("meta", {})
+        chars = json.loads((DATA_DIR / "characters.json").read_text(encoding="utf-8"))
+        covered = len(rec.get("characters", {}))
+        print(f"推荐表: 覆盖 {covered}/{len(chars)} 个角色"
+              f"（外圈≤{rm.get('max_cavern_id')} 内圈≤{rm.get('max_planar_id')}）；"
+              f"未覆盖的角色只做单词条筛选，卡片上标 ?")
+    else:
+        print("推荐表: 缺失，套装不参与否决（运行 scripts/import_relic_recommend.py）")
+
     if not ok:
         print("\n数据缺失。请在克隆 StarRailRes 与 StarRailScore 后运行：")
         print("  python scripts/bootstrap_data.py --starrailres <路径> --srs <路径>")
@@ -229,8 +250,10 @@ def cmd_parse(args: argparse.Namespace) -> int:
             print(f"  ! {w}")
         return 1
     chars = load_chars(DATA_DIR)
-    top = rank_relic(panel.relic, chars.values(), data, top_n=args.top)
-    print_result(panel, data, top, scoring.validate_hits(panel.relic, data))
+    vetoed: list = []
+    top = rank_relic(panel.relic, chars.values(), data, top_n=args.top, vetoed=vetoed)
+    print_result(panel, data, top, scoring.validate_hits(panel.relic, data),
+                 vetoed=vetoed)
     return 0
 
 
@@ -250,8 +273,10 @@ def cmd_read(args: argparse.Namespace) -> int:
             print(f"  {ln.x:.3f},{ln.y:.3f} h={ln.h:.3f}  {ln.text}")
         return 1
     chars = load_chars(DATA_DIR)
-    top = rank_relic(panel.relic, chars.values(), data, top_n=args.top)
-    print_result(panel, data, top, scoring.validate_hits(panel.relic, data))
+    vetoed: list = []
+    top = rank_relic(panel.relic, chars.values(), data, top_n=args.top, vetoed=vetoed)
+    print_result(panel, data, top, scoring.validate_hits(panel.relic, data),
+                 vetoed=vetoed)
     return 0
 
 
@@ -284,8 +309,10 @@ def cmd_live(args: argparse.Namespace) -> int:
                 print(f"  {ln.x:.3f},{ln.y:.3f}  {ln.text}")
         return 1
     chars = load_chars(DATA_DIR)
-    top = rank_relic(panel.relic, chars.values(), data, top_n=args.top)
-    print_result(panel, data, top, scoring.validate_hits(panel.relic, data))
+    vetoed: list = []
+    top = rank_relic(panel.relic, chars.values(), data, top_n=args.top, vetoed=vetoed)
+    print_result(panel, data, top, scoring.validate_hits(panel.relic, data),
+                 vetoed=vetoed)
     return 0
 
 
@@ -451,14 +478,16 @@ def cmd_rank(args: argparse.Namespace) -> int:
     print(f"遗器 {len(relics)} 件，角色 {len(chars)} 个\n")
     for relic in relics[: args.limit]:
         try:
-            top = rank_relic(relic, chars.values(), data, top_n=args.top)
+            vetoed = []
+            top = rank_relic(relic, chars.values(), data, top_n=args.top, vetoed=vetoed)
         except Exception as exc:  # noqa: BLE001 数据不齐时给出可读原因
             print(f"{relic.relic_id or relic.set_id} 部位{relic.slot}: 无法打分 — {exc}")
             continue
         print(f"[{relic.set_id} 部位{relic.slot}] +{relic.level} "
               f"主 {relic.main_key} {relic.main_value:g}")
         for i, b in enumerate(top, 1):
-            print(f"   {i}. {b.name:<10} {fit_line(b)}")
+            flag = "" if b.set_checked else " ?"
+            print(f"   {i}. {b.name:<10}{flag} {fit_line(b)}")
         print()
     return 0
 

@@ -108,6 +108,7 @@ MAIN_H = 26
 SUB_ROW_H = 21
 LEGEND_H = 18
 CHAR_ROW_H = 22
+EMPTY_H = 24  # 「无推荐角色」占位行的高度，与一行角色等高略高
 
 COL_IDX = PAD
 COL_NAME = PAD + 16
@@ -217,8 +218,10 @@ class ReportCard(QWidget):
         plan["legend"] = y
         y += LEGEND_H
         plan["rows"] = y
-        height = y + len(rep.top) * CHAR_ROW_H + (18 if rep.check else 0) + PAD
-        plan.update(height=height, sub_rows=sub_rows, two_col=two_col)
+        # 一个角色都没剩下时不留空白：写一行「无推荐角色」，否则卡片底部像被裁掉了
+        rows_h = len(rep.top) * CHAR_ROW_H if rep.top else EMPTY_H
+        height = y + rows_h + (18 if rep.check else 0) + PAD
+        plan.update(height=height, sub_rows=sub_rows, two_col=two_col, rows_h=rows_h)
         return plan
 
     def _measure(self) -> int:
@@ -343,6 +346,11 @@ class ReportCard(QWidget):
         p.setPen(FAINT)
         p.drawText(QRect(COL_MAIN, y, W_MAIN, LEGEND_H),
                    Qt.AlignLeft | Qt.AlignVCenter, "主")
+        # 名单变短的原因要写在卡上：不说「排除了 12 个」，用户会以为漏识别了
+        if report.vetoed:
+            p.drawText(QRect(COL_MARK, y, W_MARK, LEGEND_H),
+                       Qt.AlignRight | Qt.AlignVCenter,
+                       f"已排除 {report.vetoed} 个不推荐角色")
         settled = all(b.settled for b in report.top) if report.top else False
         p.drawText(QRect(COL_SCORE, y, W_SCORE, LEGEND_H),
                    Qt.AlignRight | Qt.AlignVCenter,
@@ -351,6 +359,14 @@ class ReportCard(QWidget):
         # 角色行
         marks_font = QFont("Microsoft YaHei UI")
         marks_font.setPointSizeF(7.5)
+        if not report.top:
+            # 全部被否决：这张卡没有可给的人。说清楚是哪一道没过，
+            # 不然用户只会看到「识别成功了但一个人都没有」，以为是 bug。
+            p.setFont(QFont("Microsoft YaHei UI", 9))
+            p.setPen(DIM)
+            p.drawText(QRect(PAD, plan["rows"], inner, EMPTY_H),
+                       Qt.AlignLeft | Qt.AlignVCenter,
+                       "没有角色推荐这件（套装或主词条都不匹配）")
         for i, b in enumerate(report.top, 1):
             y = plan["rows"] + (i - 1) * CHAR_ROW_H
             p.setFont(QFont("Microsoft YaHei UI", 9))
@@ -360,8 +376,17 @@ class ReportCard(QWidget):
             # 名字：5 字以内大多数能用；超长就省略，避免压到适配数列
             p.setPen(TEXT)
             fm = QFontMetrics(p.font())
+            room = W_NAME - (12 if not b.set_checked else 2)
             p.drawText(QRect(COL_NAME, y, W_NAME, 20), Qt.AlignLeft | Qt.AlignVCenter,
-                       fm.elidedText(b.name, Qt.ElideRight, W_NAME - 2))
+                       fm.elidedText(b.name, Qt.ElideRight, room))
+            # 套装没校验（推荐表没覆盖这个角色，或套装比快照新）时标个 ?
+            # 不标的话，用户没法区分「套装确认推荐」和「根本没查」
+            if not b.set_checked:
+                p.setFont(QFont("Microsoft YaHei UI", 7.5))
+                p.setPen(FAINT)
+                p.drawText(QRect(COL_NAME + room + 1, y, 10, 20),
+                           Qt.AlignLeft | Qt.AlignVCenter, "?")
+                p.setFont(QFont("Microsoft YaHei UI", 9))
 
             # 适配属性数：主 1 + 命中的副词条条数
             p.setFont(QFont("Microsoft YaHei UI", 8))
@@ -406,7 +431,7 @@ class ReportCard(QWidget):
         if report.check:
             p.setFont(QFont("Microsoft YaHei UI", 8))
             p.setPen(QColor(248, 113, 113))
-            p.drawText(QRect(PAD, plan["rows"] + len(report.top) * CHAR_ROW_H + 2,
+            p.drawText(QRect(PAD, plan["rows"] + plan["rows_h"] + 2,
                              inner, 16),
                        Qt.AlignLeft | Qt.AlignVCenter, "数值可能读错，谨慎参考")
 

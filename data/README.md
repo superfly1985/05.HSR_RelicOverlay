@@ -35,10 +35,34 @@ python scripts/bootstrap_data.py --starrailres ./StarRailRes --srs ./StarRailSco
 | `characters.json` | `{charId: "中文名"}` | StarRailRes `characters.json` |
 | `affix_names.json` | `{prop: {name, percent}}`，OCR 反查用 | StarRailRes `properties.json` |
 | `relic_sets.json` | `{setId: "套装名"}` | StarRailRes `relic_sets.json` |
+| `relic_recommend.json` | `{charId: {sets, planar}}` + 快照上限 | 游戏客户端 `AvatarRelicRecommend` 表 |
 | `meta.json` | 生成溯源：上游 commit、各表条目数 | 生成时写入 |
+| `upstream/AvatarRelicRecommend.json` | 官方遗器推荐表原始转储（未加工） | 见下节 |
 | `layout.json` | 可选：面板裁剪比例（手工校准生成） | [`05-识别与校准.md`](../docs/05-识别与校准.md) |
 | `relic_library.json` | 可选：抓包导出的全背包遗器 | reliquary-archiver |
 | `settings.json` | 可选：界面偏好（显示条数、鼠标穿透、拖过的位置） | 程序自动写入，删掉即恢复默认 |
+
+## 推荐套装表（可选但强烈建议）
+
+「角色适配」的套装否决靠这张表。没有它也能跑，只是套装不参与筛选。
+
+```bash
+# 1) 放上游原始表（游戏客户端的 AvatarRelicRecommend 表）
+#    公开镜像（2.5 版快照）：
+#    https://raw.githubusercontent.com/iam-akuzihs/StarRailData/master/ExcelOutput/AvatarRelicRecommend.json
+#    存成 data/upstream/AvatarRelicRecommend.json
+#
+# 2) 生成
+python scripts/import_relic_recommend.py
+```
+
+脚本会校验套装 ID 都能在 `relic_sets.json` 里找到，并记下 `max_cavern_id` /
+`max_planar_id`（快照收录的最大套装 ID）。**这两个上限很重要**：超过它们的套装是快照
+之后才出的新套装，表里不可能有，程序一律不否决，否则每出一个新套装就会误杀一批角色。
+
+覆盖率会打在 `doctor` 里。当前快照 62/99 个角色，缺的是 3.x/4.x 新角色——这些角色
+只做单词条筛选，卡片上名字后标 `?`，提示「套装这一道没校验」。拿到更新版本的转储后
+重跑一次即可补齐。
 
 ## 硬性约束
 

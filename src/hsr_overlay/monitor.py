@@ -45,6 +45,7 @@ class RelicReport:
     check: str | None  # 命中次数校验的告警，None 表示通过
     elapsed_ms: float
     at: float  # monotonic 时间戳
+    vetoed: int = 0  # 被「主词条/套装不推荐」否掉的角色数，面板用来提示
 
     @property
     def slot_name(self) -> str:
@@ -212,7 +213,10 @@ class Monitor:
         self._key = key
         self.seen += 1
 
-        top = rank_relic(panel.relic, self.chars, self.data, top_n=self.top_n)
+        # 被否决的角色单独收着：面板要显示「排除了几个」，用户才知道名单为什么变短
+        vetoed: list[ScoreBreakdown] = []
+        top = rank_relic(panel.relic, self.chars, self.data, top_n=self.top_n,
+                         vetoed=vetoed)
         return RelicReport(
             relic=panel.relic,
             panel=panel,
@@ -220,6 +224,7 @@ class Monitor:
             check=validate_hits(panel.relic, self.data),
             elapsed_ms=elapsed,
             at=time.monotonic(),
+            vetoed=len(vetoed),
         )
 
     def _poll_frame(self, frame, *, force: bool = False) -> RelicReport | None:

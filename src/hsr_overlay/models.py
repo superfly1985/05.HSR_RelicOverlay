@@ -83,6 +83,19 @@ class AffixInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class SetRecommend:
+    """一个角色的推荐套装（来自官方遗器推荐表）。
+
+    外圈（洞窟套装，部位 1~4）与内圈（位面饰品，部位 5~6）是两份独立的列表：
+    一件躯干的套装不可能拿内圈列表去比。合成一个集合会让「位面球套装名恰好
+    等于某个洞窟套装」这种巧合通过检查，所以分开存。
+    """
+
+    cavern: frozenset[int] = frozenset()
+    planar: frozenset[int] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
 class StatMark:
     """一条「该角色是否吃这条副词条」的标记，用于面板上的 +1 / +0 序列。"""
 
@@ -104,6 +117,8 @@ class ScoreBreakdown:
 
     # --- 适配视图（面板「角色适配」区用的字段） ---
     main_ok: bool = False  # 主词条是否适配（不适配则面板上不显示主属性）
+    set_ok: bool = True  # 套装是否在该角色推荐列表里（False = 直接否决，不进榜）
+    set_checked: bool = False  # 套装这一道到底判了没有（False = 推荐表没覆盖，面板标 ?）
     main_name: str = ""  # 主词条短名
     marks: tuple[StatMark, ...] = ()  # 按该角色优势顺序排列的副词条命中标记
     hits: int = 0  # 适配属性数 = 主(0/1) + 命中的副词条条数

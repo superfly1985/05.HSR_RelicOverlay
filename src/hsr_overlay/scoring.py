@@ -27,6 +27,13 @@ v1.1 增加「适配视图」与「满级区间」：
     主词条部分随等级线性，到 +15 时正好等于权重本身（(15+1)/16 = 1），
     所以区间只由副词条那一段撑开。
 
+v1.2 增加「推荐过滤」（角色适配的否决，不改变分数本身）：
+      - main_ok 从「权重 > 0」收紧成「本部位权重达到最高权重的半档」。SRS 给非推荐
+        词条留了 0.1 的保底权重，用 >0 判等于不筛：给景元一件生命%躯干，他照样上榜。
+      - set_ok 按官方推荐套装表否决（GameData.set_recommended），三态：明确在、
+        明确不在、判不了（新角色/新套装）。只有「明确不在」才否决。
+      - 两道任一不过就不进榜，所以榜单条数可能少于 top_n。
+
 口径版本记录在 SCORING_VERSION，换口径不改结构。
 """
 
@@ -39,12 +46,27 @@ from .format import short_prop
 from .game_data import GameData
 from .models import CharacterScore, Relic, ScoreBreakdown, StatMark
 
-SCORING_VERSION = "srs-n/1.1"
+SCORING_VERSION = "srs-n/1.2"
 
 MAX_RELIC_LEVEL = 15
 
 # 一行最多放几个副词条标记：遗器本身最多 4 条副词条，所以 4 个格子够用。
 MARKS_SHOWN = 4
+
+# 主词条「适配」的判定：该词条权重达到本部位最高权重的这一比例才算推荐。
+# SRS 给每个部位的非推荐词条一个 0.1~0.2 的保底权重（谁都不至于完全吃不上），
+# 所以「权重 > 0」几乎对所有人都成立——用它做筛选等于没筛。取半档可以把
+# 「能用」和「推荐」分开：1.0 的暴击率 vs 0.1 的生命值。
+MAIN_ADAPT_RATIO = 0.5
+
+
+def main_adapted(char: CharacterScore, slot: str, main_key: str) -> bool:
+    """该角色是否推荐这件遗器的主词条（本部位权重达到最高权重的半档以上）。"""
+    weights = char.main.get(str(slot), {})
+    best = max(weights.values(), default=0.0)
+    if best <= 0:
+        return False
+    return weights.get(main_key, 0.0) >= best * MAIN_ADAPT_RATIO
 
 
 class MissingRollSpec(RuntimeError):
@@ -211,16 +233,21 @@ def score_relic(
         proj_low = proj_high = total
 
     marks, sub_hits = _adapter_marks(relic, char, data)
+    main_ok = main_adapted(char, relic.slot, relic.main_key)
+    # 套装判定是三态：False 才否决；None（表没覆盖/套装名没读到）算「没校验」
+    verdict = data.set_recommended(char.char_id, relic.slot, relic.set_id)
     return ScoreBreakdown(
         char_id=char.char_id,
         name=char.name,
         total=total,
         main_part=main_part,
         sub_part=sub_part,
-        main_ok=main_weight > 0,
+        main_ok=main_ok,
+        set_ok=verdict is not False,
+        set_checked=verdict is not None,
         main_name=short_prop(data, relic.main_key) if relic.main_key else "",
         marks=marks,
-        hits=(1 if main_weight > 0 else 0) + sub_hits,
+        hits=(1 if main_ok else 0) + sub_hits,
         proj_low=proj_low,
         proj_high=proj_high,
     )
@@ -231,15 +258,31 @@ def rank_relic(
     chars: Iterable[CharacterScore],
     data: GameData,
     top_n: int | None = 5,
+    vetoed: list[ScoreBreakdown] | None = None,
 ) -> list[ScoreBreakdown]:
-    """全角色打分并降序排列。top_n=None 返回全部。
+    """全角色打分并降序排列，先否决再排名。top_n=None 返回全部。
+
+    两道否决（任何一道不过就不进榜）：
+        1. 主词条不适配：该角色对这件的主词条权重为 0。给速度角色一件防御%
+           躯干，它排第几都没有意义。
+        2. 套装不在该角色的推荐列表里（官方推荐表，见 GameData.set_allowed）。
+    榜上只留「真的能穿」的角色，所以显示的条数可能少于 top_n。
+
+    `vetoed` 传入一个列表，会把被否决的评分结果追加进去——面板用它显示
+    「排除了几个」，测试用它断言否决原因。不传就只关心幸存者。
 
     排序用「满级上界」而不是当前得分：一件 +0 的遗器当前分普遍很低，
     光看当前分排出来的名次几乎只反映主词条，答不了「这件值得练给谁」。
-    满级遗器的上界就是当前分，行为与之前一致。
     """
     if not relic.main_key:
         raise ScoreError("遗器缺少主词条，无法打分")
-    ranked = [score_relic(relic, c, data) for c in chars]
+    ranked: list[ScoreBreakdown] = []
+    for c in chars:
+        b = score_relic(relic, c, data)
+        if not b.main_ok or not b.set_ok:
+            if vetoed is not None:
+                vetoed.append(b)
+            continue
+        ranked.append(b)
     ranked.sort(key=lambda b: (b.proj_high, b.total), reverse=True)
     return ranked if top_n is None else ranked[:top_n]

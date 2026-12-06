@@ -447,3 +447,22 @@ def test_set_visible_user_follows_requested_state(app):
     assert overlay.set_visible_user(False) is False
     assert overlay.set_visible_user(False) is False   # 幂等，不会翻回来
     assert overlay.toggle_visible() is True           # 从「用户藏起」翻到显示
+
+
+def test_card_draws_empty_state_when_everyone_is_vetoed(app):
+    """全部角色被否决时不能留一块空白：要写一行「没有角色推荐这件」。
+
+    空白最难解释——用户会以为识别失败或者卡片被裁掉了。
+    """
+    from dataclasses import replace
+
+    from hsr_overlay.overlay import EMPTY_H
+
+    report = replace(_report(3), top=(), vetoed=99)
+    card = ReportCard()
+    card.set_data(DATA)
+    card.show_report(report)
+    assert card.height() == card._measure()
+    # 空态也要留出一行的位置，否则高度只差一行的「无内容」卡片看起来像被截断
+    assert card.height() >= EMPTY_H
+    card.grab()  # 真画一遍：空列表 + 「已排除」角标不能把绘制打崩

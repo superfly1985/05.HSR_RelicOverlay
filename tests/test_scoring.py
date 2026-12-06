@@ -10,7 +10,9 @@ from __future__ import annotations
 import pytest
 
 from hsr_overlay.game_data import GameData, SnapError
-from hsr_overlay.models import AffixInfo, CharacterScore, Relic, RollSpec, SubStat
+from hsr_overlay.models import (
+    AffixInfo, CharacterScore, Relic, RollSpec, SetRecommend, SubStat,
+)
 from hsr_overlay.scoring import MissingRollSpec, rank_relic, score_relic, validate_hits
 
 CR = "CriticalChanceBase"
@@ -104,14 +106,86 @@ def test_missing_roll_spec_raises():
 
 def test_rank_orders_descending():
     weak = CharacterScore(
-        char_id="1003", main={"3": {CD: 0.5}}, weight={CD: 1.0}, max_sub=10.0, name="弱适配"
+        char_id="1003", main={"3": {CR: 0.4}}, weight={CR: 0.5, CD: 1.0},
+        max_sub=10.0, name="弱适配",
     )
     relic = make_relic([(CR, CR_C2K2), (CD, CD_C3)])
     ranked = rank_relic(relic, [weak, CRIT_CHAR], DATA, top_n=5)
-    assert ranked[0].char_id == "1001"
+    assert [b.char_id for b in ranked] == ["1001", "1003"]
     assert ranked[0].total > ranked[1].total
-    _, cd_weight = max(weak.weight.items(), key=lambda kv: kv[1])
-    assert cd_weight == 1.0
+
+
+# ---------------------------------------------------------------- 推荐否决
+
+REC_DATA = GameData(
+    rolls=ROLLS,
+    main_affixes=DATA.main_affixes,
+    affix_names=AFFIX_NAMES,
+    characters={"1001": "推荐角色", "1002": "同套装角色", "1003": "无数据角色"},
+    relic_sets={"101": "测试套装", "111": "别的套装", "199": "新套装", "301": "内圈甲"},
+    recommend={
+        "1001": SetRecommend(cavern=frozenset({101}), planar=frozenset({301})),
+        "1002": SetRecommend(cavern=frozenset({111}), planar=frozenset({301})),
+    },
+    recommend_meta={"max_cavern_id": 120, "max_planar_id": 316},
+)
+
+
+def test_set_not_in_recommend_is_vetoed():
+    """套装不在推荐列表里 → 直接否决，连榜都不进。"""
+    char = CharacterScore(char_id="1002", main={"3": {CR: 1.0}},
+                          weight={CR: 1.0}, max_sub=10.0, name="同套装角色")
+    relic = make_relic([(CR, CR_C2K2)])  # set_id=101，1002 只推荐 111
+    vetoed = []
+    ranked = rank_relic(relic, [char], REC_DATA, vetoed=vetoed)
+    assert ranked == []
+    assert vetoed[0].set_ok is False
+    assert vetoed[0].main_ok is True, "否决原因是套装，不是主词条"
+
+
+def test_main_stat_not_adapted_is_vetoed():
+    """主词条权重为 0 → 否决，哪怕套装推荐、副词条命中。"""
+    char = CharacterScore(char_id="1001", main={"3": {CD: 1.0}},
+                          weight={CR: 1.0}, max_sub=10.0, name="推荐角色")
+    relic = make_relic([(CR, CR_C2K2)], main_key=CR)
+    vetoed = []
+    assert rank_relic(relic, [char], REC_DATA, vetoed=vetoed) == []
+    assert vetoed[0].main_ok is False
+
+
+def test_character_without_recommend_data_is_not_vetoed():
+    """推荐表没覆盖的新角色：判不了就不否决，宁可漏放也不误杀。"""
+    char = CharacterScore(char_id="1003", main={"3": {CR: 1.0}},
+                          weight={CR: 1.0}, max_sub=10.0, name="无数据角色")
+    assert rank_relic(make_relic([(CR, CR_C2K2)]), [char], REC_DATA)
+
+
+def test_set_newer_than_snapshot_is_not_vetoed():
+    """套装 ID 超过快照上限 = 快照之后才出的新套装，表里不可能有，不否决。"""
+    char = CharacterScore(char_id="1001", main={"3": {CR: 1.0}},
+                          weight={CR: 1.0}, max_sub=10.0, name="推荐角色")
+    relic = make_relic([(CR, CR_C2K2)])
+    relic.set_id = "199"  # 199 > max_cavern_id=120
+    assert rank_relic(relic, [char], REC_DATA)
+
+
+def test_planar_slots_use_planar_list():
+    """位面球/连结绳比的是内圈列表，不能拿外圈列表去套。"""
+    relic = make_relic([(CR, CR_C2K2)])
+    relic.slot = "5"
+    relic.set_id = "111"  # 在 1002 的外圈列表里，但不在内圈列表
+    char = CharacterScore(char_id="1002", main={"5": {CR: 1.0}},
+                          weight={CR: 1.0}, max_sub=10.0, name="同套装角色")
+    assert rank_relic(relic, [char], REC_DATA) == []
+
+
+def test_unknown_set_id_does_not_veto():
+    """套装名没识别出来（set_id 为空）：没有依据，不能否决。"""
+    char = CharacterScore(char_id="1002", main={"3": {CR: 1.0}},
+                          weight={CR: 1.0}, max_sub=10.0, name="同套装角色")
+    relic = make_relic([(CR, CR_C2K2)])
+    relic.set_id = ""
+    assert rank_relic(relic, [char], REC_DATA)
 
 
 # ---------------------------------------------------------------- 数值吸附
@@ -413,3 +487,19 @@ def test_pending_merges_into_total_when_max_level():
     relic = with_pending(15, [(CR, 0.0324)], (SPD, 2.0))
     result = score_relic(relic, FIT_CHAR, MULTI)
     assert result.total > score_relic(multi_relic(15, [(CR, 0.0324)]), FIT_CHAR, MULTI).total
+
+
+def test_set_checked_reports_whether_the_set_was_graded():
+    """面板要能区分「确认推荐」和「压根没查」，所以三态要落到 set_checked 上。"""
+    char = CharacterScore(char_id="1001", main={"3": {CR: 1.0}},
+                          weight={CR: 1.0}, max_sub=10.0, name="推荐角色")
+    assert score_relic(make_relic([(CR, CR_C2K2)]), char, REC_DATA).set_checked is True
+
+    naked = CharacterScore(char_id="1003", main={"3": {CR: 1.0}},
+                           weight={CR: 1.0}, max_sub=10.0, name="无数据角色")
+    b = score_relic(make_relic([(CR, CR_C2K2)]), naked, REC_DATA)
+    assert b.set_checked is False and b.set_ok is True
+
+    relic = make_relic([(CR, CR_C2K2)])
+    relic.set_id = "199"  # 快照之后的新套装：判不了，标 ?
+    assert score_relic(relic, char, REC_DATA).set_checked is False
