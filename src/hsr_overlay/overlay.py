@@ -471,6 +471,7 @@ class MonitorWorker(QThread):
     def run(self) -> None:  # noqa: D102
         self.monitor.on_pending = self.pending.emit
         self.monitor.on_settled = self.settled.emit
+        self._was_present: bool | None = None  # 上一轮的在场状态，用于只报一次「不在」
         while not self._stop.is_set():
             if self._paused.is_set():
                 self._wake.wait(0.3)
@@ -493,16 +494,21 @@ class MonitorWorker(QThread):
                           flush=True)
                 self.report.emit(got)
             elif self.monitor.present is False:
-                if self.verbose:
-                    print(f"  [面板不在] {self.monitor.last_note or '未检测到遗器面板'}",
-                          flush=True)
-                self.absent.emit(self.monitor.last_note or "未检测到遗器面板")
+                # 只在「在 → 不在」这一下上报一次。门控判「不在」后每轮都会
+                # present=False，跟着每轮 emit 的话，站在地图里日志每 0.6 秒
+                # 刷一行「[面板不在]」，把真正的换件记录冲没了。
+                if self._was_present is not False:
+                    if self.verbose:
+                        print(f"  [面板不在] {self.monitor.last_note or '未检测到遗器面板'}",
+                              flush=True)
+                    self.absent.emit(self.monitor.last_note or "未检测到遗器面板")
                 self.monitor.last_note = ""
             elif self.monitor.last_note:
                 if self.verbose:
                     print(f"  [未读全] {self.monitor.last_note}", flush=True)
                 self.status.emit(self.monitor.last_note)
                 self.monitor.last_note = ""
+            self._was_present = self.monitor.present
             wait = self.interval if self.monitor.present is not False else self.slow_interval
             self._wake.wait(wait)
             self._wake.clear()
