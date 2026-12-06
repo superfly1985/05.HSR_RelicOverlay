@@ -18,8 +18,15 @@ import cv2
 
 from .game_data import GameData
 from .locate import Layout, crop
-from .models import Relic
-from .parse import UI_BADGES, OcrLine, ParsedPanel, build_relic
+from .models import SLOT_NAMES, Relic
+from .parse import (
+    UI_BADGES,
+    OcrLine,
+    ParsedPanel,
+    build_relic,
+    find_slot,
+    split_locked,
+)
 
 
 class OcrUnavailable(RuntimeError):
@@ -128,13 +135,19 @@ def _rec_only(engine, image) -> str | None:
 
 
 def _rows_missing_value(lines: list[OcrLine], data: GameData) -> list[OcrLine]:
-    """挑出「词条名读到了、同一行右边却没有数值」的行。"""
+    """挑出「词条名读到了、同一行右边却没有数值」的行。
+
+    带「（+3 可激活）」的第 4 条也算在内——先把后缀剥掉再查词条名。不剥的话
+    "防御力（+3可激活）" 在 name_index 里查不到，这一行就永远不会被补读，
+    表现是实机上第 4 条整条消失（名字有、数值没有、最后连词条都丢了）。
+    """
     nums = [l for l in lines if _VALUE_ONLY.match(l.text.replace(" ", ""))]
     missing: list[OcrLine] = []
     for line in lines:
         text = line.text.replace(" ", "")
         for badge in UI_BADGES:
             text = text.replace(badge, "")
+        text, _pending = split_locked(text)
         if text not in data.name_index:
             continue
         if any(
@@ -191,6 +204,52 @@ def reread_missing_values(view, lines: list[OcrLine], data: GameData) -> list[Oc
     return lines + extra
 
 
+def reread_missing_slot(view, lines: list[OcrLine]) -> list[OcrLine]:
+    """部位那一行（躯干/头部/位面球…）漏检时单独补读一次。
+
+    为什么单独补：部位名印在**浅褐色卡片背景**上，白字与底色的灰度差只有
+    ~90，检测器在整幅图上经常整行不给框（实测「躯干」连续多帧漏检，
+    表现为整张卡片报「未识别到部位」）。把那一小条裁出来放大 3 倍再跑一遍
+    就稳定读得出（置信度 0.5~0.7）。
+
+    代价：一次整段 OCR 约 330ms。只在「真的没读到部位」时才跑，读到就完全不
+    进入这个函数，所以正常翻页不受影响。
+    """
+    if find_slot(lines) is not None:
+        return lines
+    level = next(
+        (l for l in lines if re.match(r"^\+?\d{1,2}\+?$", l.text.replace(" ", ""))),
+        None,
+    )
+    if level is None:
+        return lines  # 连等级都没读到，裁哪一条都是猜，交给上层报错
+
+    height, width = view.shape[:2]
+    y0 = max(0, int((level.y - level.h * 1.6) * height))
+    y1 = int((level.y - level.h * 0.15) * height)
+    x0 = int(max(0.0, level.x - 0.02) * width)
+    x1 = int((level.x + 0.22) * width)
+    if x1 - x0 < 20 or y1 - y0 < 10:
+        return lines
+
+    strip = view[y0:y1, x0:x1]
+    big = cv2.resize(strip, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    found = find_slot(run_ocr(big))
+    if found is None:
+        return lines
+    name = SLOT_NAMES[found]
+    return lines + [
+        OcrLine(
+            text=name,
+            x=level.x,
+            y=(level.y - level.h * 1.05),
+            w=0.18,
+            h=level.h,
+            score=0.5,
+        )
+    ]
+
+
 def read_panel(
     frame,
     data: GameData,
@@ -210,6 +269,8 @@ def read_panel(
     # 检测器漏掉的数值（典型是「速度 2」「防御力 19」）在这里补读一次；
     # 必须在坐标换算之前做，因为裁格子要用 view 的像素坐标。
     lines = reread_missing_values(view, lines, data)
+    # 部位名印在浅色卡片背景上，检测器偶尔整行漏掉 —— 漏了就整张卡失效，单独补
+    lines = reread_missing_slot(view, lines)
     if box:
         lines = [
             OcrLine(

@@ -315,14 +315,18 @@ class ReportCard(QWidget):
                        Qt.AlignLeft | Qt.AlignVCenter, format_prop(data, snap.prop))
 
             value = format_value(data, snap.prop, snap.value)
+            # 两个标记可以同时成立：第 4 条「+3 可激活」的数值也可能没读到。
+            # 写成 elif 会把 `~` 吃掉，用户就以为 2.0 是读到的确定值。
+            if snap.inferred:
+                value = "~" + value
+            if snap.pending:
+                value += "（+3）"
             if snap.pending:
                 p.setPen(FAINT)
-                value += "（+3）"
-            elif snap.inferred:
+            elif snap.inferred or snap.low_confidence:
                 p.setPen(CYAN)
-                value = "~" + value
             else:
-                p.setPen(CYAN if snap.low_confidence else TEXT)
+                p.setPen(TEXT)
             p.drawText(QRect(x, y + row * SUB_ROW_H, colw, 20),
                        Qt.AlignRight | Qt.AlignVCenter, value)
 

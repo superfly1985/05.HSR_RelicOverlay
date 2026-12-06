@@ -220,8 +220,12 @@ class AffixHit:
 _BRACKETS = re.compile(r"[（(][^）)]*[）)]")
 
 
-def _split_locked(text: str) -> tuple[str, bool]:
-    """「防御力（+3可激活）」→ ("防御力", True)。"""
+def split_locked(text: str) -> tuple[str, bool]:
+    """「防御力（+3可激活）」→ ("防御力", True)。
+
+    公开给 recognize 用：判断「这行是不是缺了数值」时，必须先把这个后缀剥掉，
+    否则 "防御力（+3可激活）" 查不到词条名，就永远不会被补读。
+    """
     pending = any(mark in text for mark in LOCKED_MARK)
     if pending:
         text = _BRACKETS.sub("", text)
@@ -270,7 +274,7 @@ def _collect_rows(
     for line in scope:
         if id(line) in used:
             continue
-        text, pending = _split_locked(clean(line.text))
+        text, pending = split_locked(clean(line.text))
         partner = _numeric_partner(line, nums, used)
         percent = bool(partner and "%" in normalize(partner.text))
         if partner is None:
@@ -593,6 +597,17 @@ def build_relic(
     active = sum(1 for s in subs if not s.pending)
     if active > 4:
         panel.warnings.append(f"副词条识别到 {active} 条，超过 4 条，可能存在误识别")
+
+    # 「（+3可激活）」那行如果已经作为 pending 副词条进了 subs，就不该再在
+    # panel.locked 里报一次——否则界面上同一件事说两遍，第二遍还带着原始括号文本。
+    if panel.locked:
+        pending_names = {
+            data.affix_names[s.prop].name for s in panel.subs if s.pending
+        }
+        panel.locked = [
+            text for text in panel.locked
+            if not any(text.startswith(name) for name in pending_names)
+        ]
 
     set_id_value = set_id or (
         next((k for k, v in data.relic_sets.items() if v == panel.set_name), "")
