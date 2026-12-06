@@ -20,6 +20,50 @@ def format_prop(data: GameData, prop: str) -> str:
     return info.name if info else prop
 
 
+# 「角色适配」一行里要塞 4~5 个词条标记，全名放不下（暴击伤害+1 一条就要 70px）。
+# 这里只做显示用的压缩，不改任何数据：4 字 → 2 字，属性伤害 → X伤。
+SHORT_NAMES = {
+    "攻击力": "攻击",
+    "生命值": "生命",
+    "防御力": "防御",
+    "暴击率": "暴率",
+    "暴击伤害": "暴伤",
+    "速度": "速度",
+    "击破特攻": "击破",
+    "效果命中": "命中",
+    "效果抵抗": "抵抗",
+    "能量恢复效率": "充能",
+    "治疗量加成": "治疗",
+}
+
+ELEMENT_SHORT = {
+    "物理": "物伤", "火": "火伤", "冰": "冰伤", "雷": "雷伤",
+    "风": "风伤", "量子": "量子", "虚数": "虚数",
+}
+
+
+def short_prop(data: GameData, prop: str) -> str:
+    """词条短名，供窄列排版使用。
+
+    生命/攻击/防御 同时存在「百分比」和「固定值」两种（HPAddedRatio vs HPDelta），
+    短名若都一样，「角色适配」一行里会出现两个 生命+1，分不清是哪个。这里给
+    百分比版本加 % 后缀，和游戏面板的写法一致。
+    """
+    full = format_prop(data, prop)
+    info = data.affix_names.get(prop)
+    if full in SHORT_NAMES:
+        short = SHORT_NAMES[full]
+        if info is not None and info.percent and full in ("攻击力", "生命值", "防御力"):
+            return short + "%"
+        return short
+    if full.endswith("属性伤害提高"):
+        elem = full[: -len("属性伤害提高")]
+        if elem in ELEMENT_SHORT:
+            return ELEMENT_SHORT[elem]
+        return elem + "伤"
+    return full
+
+
 def format_value(data: GameData, prop: str, value: float) -> str:
     """按**游戏 UI 的显示规则**格式化，不是按数学四舍五入。
 

@@ -22,7 +22,13 @@ from hsr_overlay.cli import load_chars  # noqa: E402
 from hsr_overlay.game_data import load_game_data  # noqa: E402
 from hsr_overlay.models import Relic, SubStat  # noqa: E402
 from hsr_overlay.monitor import RelicReport  # noqa: E402
-from hsr_overlay.overlay import CARD_W, PAD, Overlay, ReportCard  # noqa: E402
+from hsr_overlay.overlay import (  # noqa: E402
+    CARD_W,
+    CHAR_ROW_H,
+    PAD,
+    Overlay,
+    ReportCard,
+)
 from hsr_overlay.parse import ParsedPanel  # noqa: E402
 from hsr_overlay.scoring import rank_relic  # noqa: E402
 
@@ -102,18 +108,77 @@ def test_overlay_shrinks_back_to_idle(app):
 
 
 def test_content_bottom_fits_inside_window(app):
-    """按绘制顺序累加，最后一行排行榜的底边必须落在窗口内。"""
+    """最后一行角色适配的底边必须落在窗口内（含底部留白）。"""
     card = ReportCard()
     card.set_data(DATA)
     overlay = Overlay(card, WindowInfo(0, "test", 0, 0, 2560, 1440), visible=False)
+    report = _report(4, top_n=5)
+    card.show_report(report)
+    app.processEvents()
+
+    plan = card._plan()  # noqa: SLF001 测的就是这份几何
+    bottom = plan["rows"] + len(report.top) * CHAR_ROW_H
+    assert bottom + PAD <= overlay.height(), (
+        f"内容底边 {bottom}px 超出窗口 {overlay.height()}px，会被裁切"
+    )
+
+
+def test_card_respects_window_edges(app):
+    """卡片会夹在游戏窗口内：贴右缘/贴底部都不能露出一截到屏幕外。"""
+    win = WindowInfo(0, "test", 100, 50, 2560, 1440)
+    card = ReportCard()
+    card.set_data(DATA)
+    overlay = Overlay(card, win, visible=False, anchor=(0.95, 0.95))
     card.show_report(_report(4, top_n=5))
     app.processEvents()
 
-    # 与 _paint_report 的纵向累加保持一致
-    subs = 4
-    rows = 2  # 4 条走两列
-    y = PAD + 22 + 18 + 26 + rows * 21 + 12
-    bottom = y + 5 * 22
-    assert bottom <= overlay.height(), (
-        f"内容底边 {bottom}px 超出窗口 {overlay.height()}px，会被裁切"
+    geo = overlay.geometry()
+    assert geo.left() >= win.left and geo.top() >= win.top
+    assert geo.left() + geo.width() <= win.left + win.width
+    assert geo.top() + geo.height() <= win.top + win.height
+
+
+def test_default_anchor_lands_on_set_description(app):
+    """默认锚点要落在套装描述区：既不压主词条/副词条数值，也不越出面板。
+
+    这是用户明确提的第一条：之前贴右缘顶部会把副词条数值挡住。
+    """
+    win = WindowInfo(0, "test", 0, 0, 2560, 1440)
+    card = ReportCard()
+    card.set_data(DATA)
+    overlay = Overlay(card, win, visible=False)
+    card.show_report(_report(4, top_n=5))
+    app.processEvents()
+
+    top_ratio = overlay.y() / win.height
+    # 1440p 实测：副词条最后一行的底边在 0.44 左右，套装标题从 0.49 开始
+    assert 0.43 <= top_ratio <= 0.50, f"锚点竖直位置 {top_ratio:.3f} 会压到词条"
+    assert overlay.x() + CARD_W <= win.width, "卡片不能越出窗口右缘"
+
+
+def test_mark_cells_fit_longest_label(app):
+    """四个标记格必须放得下最长的「生命%+1」。
+
+    之前用 8pt 排四格，实测这条 46px，格子只有 44px，最后一个字直接被裁掉
+    （屏幕上看到「防御%-」）。这里用真实字体度量锁住，改字号/宽度会立刻报错。
+    """
+    from PySide6.QtGui import QFont, QFontMetrics
+
+    from hsr_overlay.overlay import W_MARK
+
+    font = QFont("Microsoft YaHei UI")
+    font.setPointSizeF(7.5)
+    longest = QFontMetrics(font).horizontalAdvance("生命%+1")
+    assert W_MARK / 4 - 4 >= longest, (
+        f"标记格 {W_MARK / 4 - 4:.0f}px 放不下 {longest}px 的标签"
     )
+
+
+def test_score_column_fits_range_text(app):
+    """未满级要显示「66.2~69.1%」这种区间，得分列必须够宽。"""
+    from PySide6.QtGui import QFont, QFontMetrics
+
+    from hsr_overlay.overlay import W_SCORE
+
+    width = QFontMetrics(QFont("Microsoft YaHei UI", 9)).horizontalAdvance("66.2~69.1%")
+    assert W_SCORE >= width

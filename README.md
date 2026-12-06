@@ -17,8 +17,9 @@
 | M1 需求冻结 | ✅ D1–D5 已定，见 `docs/02-决策记录.md` |
 | M2.1 数据层 | ✅ 真实游戏数据 + SRS-N 打分 |
 | M2.2 识别层 | ✅ 截图 → OCR → 解析 → 吸附 → 打分 |
-| M2.3 实机验证 | ✅ 三个真实 UI 差异已修正，48 项测试 |
+| M2.3 实机验证 | ✅ 三个真实 UI 差异已修正，82 项测试 |
 | M3.1 浮层 | ✅ 透明置顶跟随 + 鼠标穿透 + 排除自身捕获 |
+| M3.2 版面与适配视图 | ✅ 卡片落在套装描述区，每角色给适配数/标记/满级区间 |
 | M3.5 F8/F9 | ⬜ 待抓包样本 |
 | M4 打包 | ⬜ |
 
@@ -46,8 +47,14 @@ PYTHONPATH=src python -m hsr_overlay.cli doctor
 PYTHONPATH=src python -m hsr_overlay.cli overlay
 ```
 
-浮层默认**鼠标穿透**，点击会直接落到游戏，不影响操作。想调整位置用
-`--draggable` 启动，拖到合适位置后可以记下来。
+浮层默认**鼠标穿透**，点击会直接落到游戏，不影响操作。卡片默认落在游戏自己的
+「套装效果描述」块上，不压主词条和副词条；位置不满意可以调：
+
+```bash
+PYTHONPATH=src python -m hsr_overlay.cli overlay --anchor 0.72,0.455   # 临时试
+PYTHONPATH=src python -m hsr_overlay.cli anchor 0.72 0.50              # 改写 layout.json
+PYTHONPATH=src python -m hsr_overlay.cli anchor                        # 看当前值
+```
 
 不需要浮层时，命令行也能出同样的分数：
 
@@ -75,7 +82,8 @@ PYTHONPATH=src python -m hsr_overlay.cli watch                     # 翻一件�
 │   ├── overlay.py     透明置顶浮层（PySide6）
 │   └── cli.py         命令行
 ├── scripts/           bootstrap_data.py（数据生成 + 一致性校验）
-├── tests/             48 项测试，含真实 UI 回归夹具
+│                     render_card.py（离线渲染卡片 PNG，调版面用）
+├── tests/             82 项测试，含真实 UI 回归夹具与字体度量
 ├── data/              运行时数据（除 layout.json 外不入库）
 └── docs/
     ├── 01-需求说明.md
@@ -101,6 +109,9 @@ PYTHONPATH=src python -m hsr_overlay.cli watch                     # 翻一件�
 | 识别策略 | 不做全字段硬识别，靠「数值吸附 + 命中次数校验」容错 |
 | 打分口径 | SRS-N：主词条 50% + 副词条 50%，`c + 0.1k` 精确反推 |
 | 出错行为 | 宁可不出分，也不出错的分 |
+| 角色适配视图 | 主属性只显示适配的；副词条按角色优势顺序标 +1/+0，并给适配数 |
+| 未满级遗器 | 给强化到 +15 的得分区间（全歪 ~ 全中优势属性）；满级给确定值 |
+| 排序口径 | 按满级上界降序——答「值得练给谁」，而不是「现在多少分」 |
 | 浮层自身干扰 | `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`，让浮层对自己的截图不可见 |
 
 ## 相关项目

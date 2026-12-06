@@ -78,6 +78,15 @@ class AffixInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class StatMark:
+    """一条「该角色是否吃这条副词条」的标记，用于面板上的 +1 / +0 序列。"""
+
+    key: str
+    name: str  # 短名，如 暴伤 / 暴率 / 速度
+    hit: bool  # 遗器上确实有这条副词条
+
+
+@dataclass(frozen=True, slots=True)
 class ScoreBreakdown:
     """一件遗器对某个角色的评分结果。"""
 
@@ -87,6 +96,24 @@ class ScoreBreakdown:
     main_part: float
     sub_part: float
 
+    # --- 适配视图（面板「角色适配」区用的字段） ---
+    main_ok: bool = False  # 主词条是否适配（不适配则面板上不显示主属性）
+    main_name: str = ""  # 主词条短名
+    marks: tuple[StatMark, ...] = ()  # 按该角色优势顺序排列的副词条命中标记
+    hits: int = 0  # 适配属性数 = 主(0/1) + 命中的副词条条数
+    proj_low: float = 0.0  # 强化到 +15 后的得分下界（0~1）
+    proj_high: float = 0.0  # 强化到 +15 后的得分上界（0~1）
+
     @property
     def percent(self) -> float:
         return round(self.total * 100, 1)
+
+    @property
+    def final(self) -> float:
+        """已满级时就是确定值；未满级取上界（用于排序，见 rank_relic）。"""
+        return self.proj_high
+
+    @property
+    def settled(self) -> bool:
+        """满级遗器的得分是确定的，没有区间可讲。"""
+        return abs(self.proj_high - self.proj_low) < 1e-9

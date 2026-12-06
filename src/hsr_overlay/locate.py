@@ -18,12 +18,20 @@ from pathlib import Path
 from typing import Sequence
 
 
+# 浮层卡片左上角默认落点：游戏「套装效果描述」块。1450p 实测该块从 0.49 起，
+# 在上面一点放能盖住标题+描述，同时不压「防御力（+3可激活）」那一行。
+DEFAULT_CARD_ANCHOR = (0.72, 0.455)
+
+
 @dataclass(slots=True)
 class Layout:
     name: str = "default"
     reference: tuple[int, int] = (1920, 1080)
     # (left, top, width, height)，均为整帧比例；None 表示不裁剪
     panel: tuple[float, float, float, float] | None = None
+    # 浮层卡片左上角在窗口内的相对位置（0~1）。默认落在「套装效果描述」那块
+    # 空白上：那里字少、不压词条数值，是唯一能放大卡片又不动原属性的位置。
+    card: tuple[float, float] = DEFAULT_CARD_ANCHOR
     notes: str = ""
     extra: dict[str, object] = field(default_factory=dict)
 
@@ -46,6 +54,7 @@ class Layout:
             "name": self.name,
             "reference": list(self.reference),
             "panel": list(self.panel) if self.panel else None,
+            "card": list(self.card),
             "notes": self.notes,
             **self.extra,
         }
@@ -57,12 +66,18 @@ def load_layout(data_dir: str | Path) -> Layout:
         return Layout(notes="未校准：对整帧 OCR。跑 capture --grid 后填 panel 可提速。")
     raw = json.loads(path.read_text(encoding="utf-8"))
     panel = raw.get("panel")
+    card = raw.get("card") or DEFAULT_CARD_ANCHOR
     return Layout(
         name=str(raw.get("name", "default")),
         reference=tuple(raw.get("reference") or (1920, 1080)),  # type: ignore[arg-type]
         panel=tuple(panel) if panel else None,  # type: ignore[arg-type]
+        card=(float(card[0]), float(card[1])),  # type: ignore[arg-type]
         notes=str(raw.get("notes", "")),
-        extra={k: v for k, v in raw.items() if k not in {"name", "reference", "panel", "notes"}},
+        extra={
+            k: v
+            for k, v in raw.items()
+            if k not in {"name", "reference", "panel", "card", "notes"}
+        },
     )
 
 
@@ -71,6 +86,15 @@ def save_layout(layout: Layout, data_dir: str | Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(layout.to_json(), ensure_ascii=False, indent=2), encoding="utf-8")
     return path
+
+
+def set_card_anchor(data_dir: str | Path, x: float, y: float) -> Path:
+    """改浮层卡片锚点并落盘。x/y 为窗口内的相对比例（0~1）。"""
+    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+        raise ValueError(f"锚点应取 0~1 的比例，收到 ({x}, {y})")
+    layout = load_layout(data_dir)
+    layout.card = (round(x, 4), round(y, 4))
+    return save_layout(layout, data_dir)
 
 
 def crop(frame, box: tuple[int, int, int, int] | None):

@@ -8,6 +8,7 @@
     hsr-overlay live [--slot 3]            截当前游戏窗口 → 识别 → 出分（演示 M2.3）
     hsr-overlay watch                      实时监听，翻遗器就出分（悬浮窗前身）
     hsr-overlay overlay                    悬浮窗：贴在游戏画面上显示评分
+    hsr-overlay anchor [x y]               查看/修改卡片在窗口里的落点
     hsr-overlay capture [--grid]           存一张游戏窗口截图，用于版面校准
     hsr-overlay rank <relics.json>         抓包库模式：批量评分
 """
@@ -56,6 +57,19 @@ def load_chars(data_dir: Path):
 # ---------------------------------------------------------------- 输出渲染
 
 
+def fit_line(b) -> str:
+    """「角色适配」一行：适配数 · 主词条（只显示适配的）· 副词条命中序列 · 得分。
+
+    副词条按该角色的优势顺序排（暴伤 → 暴率 → 速度 …），遗器上有的写 +1、
+    没有的写 +0。未满级的遗器给的是强化到 +15 的区间，满级就是确定值。
+    """
+    marks = " ".join(f"{m.name}+{1 if m.hit else 0}" for m in b.marks)
+    main = b.main_name if b.main_ok else "--"
+    score = (f"{b.total * 100:.1f}%" if b.settled
+             else f"{b.proj_low * 100:.1f}~{b.proj_high * 100:.1f}%")
+    return f"{b.hits}项 主{main}  {marks}  {score}"
+
+
 def print_result(panel, data: GameData, top: list, checks: str | None) -> None:
     relic = panel.relic
     assert relic is not None
@@ -78,12 +92,9 @@ def print_result(panel, data: GameData, top: list, checks: str | None) -> None:
     for w in panel.warnings:
         print(f"  ! {w}")
 
-    print("\n  全角色 Top")
+    print("\n  角色适配（按满级上界排序）")
     for i, b in enumerate(top, 1):
-        print(
-            f"  {i}. {b.name:<10} {b.total * 100:>5.1f}%   "
-            f"(主 {b.main_part * 100:>4.0f} / 副 {b.sub_part * 100:>4.0f})"
-        )
+        print(f"  {i}. {b.name:<10} {fit_line(b)}")
 
 
 # ---------------------------------------------------------------- 子命令
@@ -179,12 +190,22 @@ def cmd_parse(args: argparse.Namespace) -> int:
     data = load_game_data(DATA_DIR)
     text = Path(args.txt).read_text(encoding="utf-8")
     lines: list[OcrLine] = []
-    # 支持两种格式：每行一句纯文本；或「x\ty\tw\th\t文本」制表符分隔（带坐标）
+    # 支持三种格式：
+    #   1) 每行一句纯文本
+    #   2) x\ty\tw\th\t文本              （带坐标，无置信度）
+    #   3) x\ty\tw\th\tscore\t文本       （tests/fixtures 里 OCR 原始输出的格式）
+    # 3) 必须一并支持，否则「从夹具复现问题」这条路自己先走不通。
     for i, raw in enumerate(text.splitlines()):
-        if not raw.strip():
-            continue
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue  # 夹具带表头注释
         parts = raw.split("\t")
-        if len(parts) >= 5:
+        if len(parts) >= 6 and _is_number(parts[4]):
+            lines.append(
+                OcrLine(text=parts[5], x=float(parts[0]), y=float(parts[1]),
+                        w=float(parts[2]), h=float(parts[3]),
+                        score=float(parts[4]))
+            )
+        elif len(parts) >= 5 and _is_number(parts[3]):
             lines.append(
                 OcrLine(text=parts[4], x=float(parts[0]), y=float(parts[1]),
                         w=float(parts[2]), h=float(parts[3]))
@@ -313,7 +334,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             if report.check:
                 print(f"      ! {report.check}")
             for i, b in enumerate(report.top, 1):
-                print(f"      {i}. {b.name:<10} {b.total * 100:>5.1f}%")
+                print(f"      {i}. {b.name:<10} {fit_line(b)}")
             time.sleep(args.interval)
     except KeyboardInterrupt:
         print("-" * 60)
@@ -321,9 +342,43 @@ def cmd_watch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_number(text: str) -> bool:
+    try:
+        float(text)
+    except ValueError:
+        return False
+    return True
+
+
+def parse_anchor(text: str) -> tuple[float, float]:
+    """解析 "0.72,0.50" 形式的锚点。"""
+    try:
+        ax, ay = (float(v) for v in text.replace("，", ",").split(","))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"锚点格式应为 x,y（0~1），收到 {text!r}") from exc
+    if not (0.0 <= ax <= 1.0 and 0.0 <= ay <= 1.0):
+        raise ValueError(f"锚点应取 0~1 的比例，收到 {text!r}")
+    return ax, ay
+
+
+def cmd_anchor(args: argparse.Namespace) -> int:
+    """查看/修改浮层卡片在游戏窗口里的落点（窗口内相对比例）。"""
+    from .locate import load_layout, set_card_anchor  # noqa: PLC0415
+
+    if args.x is None or args.y is None:
+        layout = load_layout(DATA_DIR)
+        print(f"当前锚点: card = [{layout.card[0]}, {layout.card[1]}]  （data/layout.json）")
+        print("修改：hsr-overlay anchor 0.72 0.50   # 卡片左上角占窗口宽/高的比例")
+        return 0
+    path = set_card_anchor(DATA_DIR, args.x, args.y)
+    print(f"已写入 data/layout.json: card = [{args.x}, {args.y}]   ({path.stat().st_size} 字节)")
+    return 0
+
+
 def cmd_overlay(args: argparse.Namespace) -> int:
     from .overlay import run  # noqa: PLC0415 延迟导入：无 UI 需求时不依赖 PySide6
 
+    anchor = parse_anchor(args.anchor) if args.anchor else None
     return run(
         DATA_DIR,
         top_n=args.top,
@@ -332,6 +387,7 @@ def cmd_overlay(args: argparse.Namespace) -> int:
         duration=args.duration,
         verbose=args.verbose,
         debug_dir=(CAPTURE_DIR / "fail") if args.save_fail else None,
+        anchor=anchor,
     )
 
 
@@ -378,8 +434,7 @@ def cmd_rank(args: argparse.Namespace) -> int:
         print(f"[{relic.set_id} 部位{relic.slot}] +{relic.level} "
               f"主 {relic.main_key} {relic.main_value:g}")
         for i, b in enumerate(top, 1):
-            print(f"   {i}. {b.name:<10} {b.total * 100:>5.1f}%  "
-                  f"(主 {b.main_part * 100:.0f} / 副 {b.sub_part * 100:.0f})")
+            print(f"   {i}. {b.name:<10} {fit_line(b)}")
         print()
     return 0
 
@@ -439,7 +494,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--verbose", action="store_true", help="在控制台打印每次识别结果")
     p.add_argument("--save-fail", action="store_true",
                    help="识别失败时把画面存到 captures/fail/（排查版面问题用）")
+    p.add_argument("--anchor", default=None,
+                   help='卡片左上角在窗口内的相对位置，如 0.72,0.50（默认读 layout.json）')
     p.set_defaults(func=cmd_overlay)
+
+    p = sub.add_parser("anchor", help="查看/修改浮层卡片的落点")
+    p.add_argument("x", type=float, nargs="?", default=None)
+    p.add_argument("y", type=float, nargs="?", default=None)
+    p.set_defaults(func=cmd_anchor)
 
     p = sub.add_parser("capture", help="保存游戏窗口截图（版面校准用）")
     p.add_argument("--grid", action="store_true", help="叠加坐标网格")

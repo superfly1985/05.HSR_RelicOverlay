@@ -227,3 +227,134 @@ def test_zero_hits_is_rejected():
         DATA.snap(CR, 0.0)
     with pytest.raises(SnapError):
         DATA.snap(CR, 0.004)
+
+
+# ---------------------------------------------------------------- 适配视图 / 满级区间
+#
+# 这一组的关注点不是「分数准不准」（上面已经锁死了），而是面板上多出来的那几列：
+# 主属性只显示适配的、副词条按优势顺序 +1/+0、适配属性数、满级得分区间。
+
+SPD = "SpeedDelta"
+DEF = "DefenceAddedRatio"
+
+MULTI = GameData(
+    rolls={
+        CR: RollSpec(base=0.02592, step=0.00324),
+        CD: RollSpec(base=0.05184, step=0.00648),
+        SPD: RollSpec(base=2.0, step=0.2),
+        DEF: RollSpec(base=0.0432, step=0.0054),
+    },
+    main_affixes={
+        "3": {CR: {"base": 0.05184, "step": 0.018144},
+              CD: {"base": 0.10368, "step": 0.036288}},
+    },
+    affix_names={
+        CR: AffixInfo("暴击率", True),
+        CD: AffixInfo("暴击伤害", True),
+        SPD: AffixInfo("速度", False),
+        DEF: AffixInfo("防御力", True),
+    },
+    characters={"1001": "测试角色"},
+    relic_sets={"101": "测试套装"},
+)
+
+# 优势顺序：暴伤(1.0) > 暴率(0.8) > 速度(0.4)；防御不吃
+FIT_CHAR = CharacterScore(
+    char_id="1001",
+    main={"3": {CR: 0.5, CD: 1.0}},
+    weight={CD: 1.0, CR: 0.8, SPD: 0.4, DEF: 0.0},
+    max_sub=10.0,
+    name="适配角色",
+)
+
+
+def multi_relic(level: int, subs) -> Relic:
+    return Relic(
+        relic_id="r2", slot="3", set_id="101", level=level, rarity=5,
+        main_key=CD, main_value=MULTI.main_value("3", CD, level),
+        substats=[SubStat(k, v) for k, v in subs],
+    )
+
+
+# 暴率 c=1,k=2（等效 1.2 次）· 防御 c=1（角色不吃）· 速度 c=1
+MIXED_SUBS = [(CR, 0.0324), (DEF, 0.0432), (SPD, 2.0)]
+
+
+def test_rolls_left_by_level():
+    from hsr_overlay.scoring import rolls_left
+
+    assert rolls_left(0) == 5
+    assert rolls_left(3) == 4
+    assert rolls_left(12) == 1
+    assert rolls_left(15) == 0
+    assert rolls_left(15) == 0
+
+
+def test_marks_order_by_character_priority():
+    """暴伤没在遗器上也要显示 +0，但要按优势顺序排在暴率前面。"""
+    result = score_relic(multi_relic(6, MIXED_SUBS), FIT_CHAR, MULTI)
+    assert [m.name for m in result.marks] == ["暴伤", "暴率", "速度"]
+    assert [m.hit for m in result.marks] == [False, True, True]
+
+
+def test_unwanted_substat_never_gets_a_mark():
+    """角色不吃的词条不占格子（防御权重 0），否则 4 格会被垃圾词条挤满。"""
+    result = score_relic(multi_relic(6, MIXED_SUBS), FIT_CHAR, MULTI)
+    assert all(m.key != DEF for m in result.marks)
+
+
+def test_adaptation_count_is_main_plus_hits():
+    result = score_relic(multi_relic(6, MIXED_SUBS), FIT_CHAR, MULTI)
+    assert result.main_ok is True
+    assert result.hits == 1 + sum(1 for m in result.marks if m.hit) == 3
+
+
+def test_main_not_suited_is_flagged_and_hidden():
+    """主词条不适配（这里是暴率主、角色只认暴伤）时不该显示主属性。"""
+    hp_char = CharacterScore(
+        char_id="1009", main={"3": {CR: 0.0}}, weight={CR: 1.0}, max_sub=10.0
+    )
+    result = score_relic(multi_relic(6, MIXED_SUBS), hp_char, MULTI)
+    assert result.main_ok is False
+    assert result.main_part == 0.0
+
+
+def test_projection_bounds_for_unleveled_relic():
+    """+6 还剩 3 次强化：下限按每次都落进最差副词条（防御，权重 0），
+    上限按每次都落进最好的副词条并且吃满 2 step（+0.2 次）。"""
+    result = score_relic(multi_relic(6, MIXED_SUBS), FIT_CHAR, MULTI)
+    raw = 1.2 * 0.8 + 1.0 * 0.4  # 暴率 c=1,k=2 → 1.2 次；速度 1 次；防御权重 0
+    assert result.total == pytest.approx(0.5 * 7 / 16 + 0.5 * raw / 10)
+    assert result.proj_low == pytest.approx(0.5 + 0.5 * raw / 10)
+    assert result.proj_high == pytest.approx(0.5 + 0.5 * (raw + 3 * 0.2 * 0.8) / 10)
+    assert not result.settled
+
+
+def test_projection_is_exact_at_max_level():
+    """满级遗器没有「以后」可言，区间必须收敛成确定值。"""
+    result = score_relic(multi_relic(15, MIXED_SUBS), FIT_CHAR, MULTI)
+    assert result.settled
+    assert result.proj_low == pytest.approx(result.total)
+    assert result.proj_high == pytest.approx(result.total)
+
+
+def test_projection_without_useful_substats_only_grows_main():
+    """四条副词条全是角色不吃的：区间宽度为 0，涨幅只来自主词条随等级。"""
+    junk = [(DEF, 0.0432), (DEF, 0.0864)]
+    result = score_relic(multi_relic(0, junk), FIT_CHAR, MULTI)
+    assert result.proj_low == pytest.approx(0.5)
+    assert result.proj_high == pytest.approx(0.5)
+
+
+def test_rank_sorts_by_projected_ceiling():
+    relic = multi_relic(6, MIXED_SUBS)
+    chars = [
+        FIT_CHAR,
+        CharacterScore(char_id="1002", main={"3": {CD: 0.2}},
+                       weight={CD: 0.2}, max_sub=10.0, name="弱适配"),
+    ]
+    ranked = rank_relic(relic, chars, MULTI, top_n=5)
+    assert ranked[0].char_id == "1001"
+    assert [b.proj_high for b in ranked] == sorted(
+        [b.proj_high for b in ranked], reverse=True
+    )
