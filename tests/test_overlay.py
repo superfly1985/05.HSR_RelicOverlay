@@ -11,6 +11,8 @@ import os
 import sys
 from pathlib import Path
 
+import numpy as np
+
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "windows")
@@ -466,3 +468,113 @@ def test_card_draws_empty_state_when_everyone_is_vetoed(app):
     # 空态也要留出一行的位置，否则高度只差一行的「无内容」卡片看起来像被截断
     assert card.height() >= EMPTY_H
     card.grab()  # 真画一遍：空列表 + 「已排除」角标不能把绘制打崩
+
+
+def test_page_hidden_hides_the_whole_overlay(app, monkeypatch):
+    """不在背包-遗器页 → 整块浮层藏起来，而不是挂一块空卡片。
+
+    以前的行为是把卡片内容换成一行「不在背包/遗器页」，窗口本身还在：
+    站在地图、光锥页、角色详情页时屏幕上一直挂着一块占地方的空卡片。
+    """
+    import hsr_overlay.overlay as ov
+
+    monkeypatch.setattr(ov, "is_foreground", lambda w: True)
+    win = WindowInfo(0, "test", 0, 0, 2560, 1440)
+    card = ReportCard()
+    card.set_data(DATA)
+    overlay = Overlay(card, win, visible=False)
+    overlay.show()
+    app.processEvents()
+    assert overlay.isVisible()
+
+    overlay.set_page_hidden(True)
+    app.processEvents()
+    assert overlay.isVisible() is False, "不在遗器页时浮层整个要藏起来"
+
+    overlay.set_page_hidden(False)
+    app.processEvents()
+    assert overlay.isVisible() is True, "回到遗器页要自动放出来"
+
+    # 幂等：重复同状态的调用不许翻来翻去
+    overlay.set_page_hidden(False)
+    app.processEvents()
+    assert overlay.isVisible() is True
+
+
+def test_page_hidden_respects_user_hidden(app, monkeypatch):
+    """用户按 F9 自己藏了之后，门控不许抢着把浮层弹出来。"""
+    import hsr_overlay.overlay as ov
+
+    monkeypatch.setattr(ov, "is_foreground", lambda w: True)
+    win = WindowInfo(0, "test", 0, 0, 2560, 1440)
+    card = ReportCard()
+    card.set_data(DATA)
+    overlay = Overlay(card, win, visible=False)
+    overlay.show()
+    overlay.set_visible_user(False)
+    app.processEvents()
+    assert overlay.isVisible() is False
+
+    overlay.set_page_hidden(True)
+    overlay.set_page_hidden(False)
+    app.processEvents()
+    assert overlay.isVisible() is False, "用户藏起时门控不能抢着显示"
+
+    overlay.set_visible_user(True)
+    app.processEvents()
+    assert overlay.isVisible() is True
+
+
+def test_track_keeps_overlay_hidden_while_off_page(app, monkeypatch):
+    """_track 轮询也要遵守页面状态：不在遗器页时不能每 200ms 弹回来。"""
+    import hsr_overlay.overlay as ov
+
+    monkeypatch.setattr(ov, "is_foreground", lambda w: True)
+    win = WindowInfo(0, "test", 0, 0, 2560, 1440)
+    card = ReportCard()
+    card.set_data(DATA)
+    overlay = Overlay(card, win, visible=False)
+    overlay.show()
+    overlay.set_page_hidden(True)
+    overlay._track()
+    app.processEvents()
+    assert overlay.isVisible() is False
+
+    overlay.set_page_hidden(False)
+    overlay._track()
+    app.processEvents()
+    assert overlay.isVisible() is True
+
+
+def test_worker_emits_page_hidden_on_gate_flip(app, monkeypatch):
+    """门控判定翻转时 worker 要发 page_hidden，且只在翻转那下发一次。"""
+    import hsr_overlay.monitor as mon_mod
+    from hsr_overlay.monitor import Monitor
+    from hsr_overlay.overlay import MonitorWorker
+    from hsr_overlay.parse import ParsedPanel
+
+    # 门控要配了 layout 才生效（没配 = 一律放行），这里给一条真实的门控框
+    from hsr_overlay.locate import Layout
+
+    mon = Monitor(DATA, CHARS.values(), WindowInfo(0, "test", 0, 0, 2560, 1440),
+                  layout=Layout(gate=(0.025, 0.0361, 0.0551, 0.0493), motion=[]))
+    monkeypatch.setattr(mon_mod, "is_foreground", lambda w: True)
+    monkeypatch.setattr(mon, "_capture", lambda: np.zeros((1440, 2560, 3), np.uint8))
+    monkeypatch.setattr(mon, "_read", lambda f: (ParsedPanel(), 0.0))
+
+    worker = MonitorWorker(mon, interval=0.01)
+    events: list[bool] = []
+    worker.page_hidden.connect(events.append)
+
+    for _ in range(mon.gate_miss_after):
+        mon.poll()
+    assert mon.gate_blocked is True
+    worker._emit_page_state()
+    worker._emit_page_state()          # 同状态再调一次不该重复发
+    assert events == [True]
+
+    mon._gate_miss = 0
+    mon.gate_blocked = False
+    worker._emit_page_state()
+    assert events == [True, False]
+    worker.stop()

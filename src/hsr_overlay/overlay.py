@@ -454,6 +454,10 @@ class MonitorWorker(QThread):
     pending = Signal()   # 画面变了、结果还没出来 → 卡片要立刻标成「识别中」
     settled = Signal()   # 这一轮读完了但没有新结果（指纹重复）→ 撤掉「识别中」
     absent = Signal(str)  # 连续读不出来 → 面板不在了，清掉旧数据
+    # 门控判定翻转：True=不在背包-遗器页（浮层整个藏起来），False=回到页面。
+    # 和 absent 分开：absent 还包括「在页面上但连续读不出来」，那种要显示提示，
+    # 藏掉窗口只会让玩家以为程序挂了。
+    page_hidden = Signal(bool)
 
     def __init__(self, monitor: Monitor, interval: float = 0.3,
                  slow_interval: float = 0.6, verbose: bool = False) -> None:
@@ -467,11 +471,12 @@ class MonitorWorker(QThread):
         self._wake = threading.Event()
         self._force = threading.Event()
         self._paused = threading.Event()
+        self._was_present: bool | None = None
+        self._was_gated: bool | None = None  # 上一轮的门控判定，翻转才发 page_hidden
 
     def run(self) -> None:  # noqa: D102
         self.monitor.on_pending = self.pending.emit
         self.monitor.on_settled = self.settled.emit
-        self._was_present: bool | None = None  # 上一轮的在场状态，用于只报一次「不在」
         while not self._stop.is_set():
             if self._paused.is_set():
                 self._wake.wait(0.3)
@@ -509,9 +514,21 @@ class MonitorWorker(QThread):
                 self.status.emit(self.monitor.last_note)
                 self.monitor.last_note = ""
             self._was_present = self.monitor.present
+            self._emit_page_state()
             wait = self.interval if self.monitor.present is not False else self.slow_interval
             self._wake.wait(wait)
             self._wake.clear()
+
+    def _emit_page_state(self) -> None:
+        """门控判定翻转时发一次 page_hidden；状态没变就什么都不发。
+
+        抽成方法不只是为了好看：run() 是个线程循环，不好直接测，
+        测试里单轮调用这个方法就能验证「只在翻转那下发」的约定。
+        """
+        gated = bool(self.monitor.gate_blocked)
+        if gated != self._was_gated:
+            self._was_gated = gated
+            self.page_hidden.emit(gated)
 
     def force_read(self) -> None:
         """F8：跳过帧差判断，立刻读一次（去抖与复核照旧）。"""
@@ -626,6 +643,11 @@ class Overlay(QWidget):
         self._drag_from: QPoint | None = None
         # 用户按 F9 主动藏起来了：这时候 _track 不能因为「游戏在前台」又把它弹出来
         self._user_hidden = False
+        # 门控判定不在背包-遗器页：整块浮层藏起来，而不是挂着一块
+        # 「不在背包/遗器页」的空卡片占着屏幕。启动时先按 False 走——
+        # 优化地显示，等第一轮门控判定（约 1s）不在页面再藏，避免「启动了但
+        # 什么都没有」被当成程序没跑起来。
+        self._page_hidden = False
         # 锚点是窗口内的相对比例，默认落在「套装描述」那块空白上：
         # 之前贴右缘顶部会压住副词条数值和角色列表，那是玩家真正要读的内容。
         self.anchor = anchor or DEFAULT_CARD_ANCHOR
@@ -755,20 +777,38 @@ class Overlay(QWidget):
         self._user_hidden = not visible
         if not visible:
             self.hide()
-        elif is_foreground(self.win):
-            # 游戏不在前台时先不弹：等 _track 发现它回到前台再显示
+        elif is_foreground(self.win) and not self._page_hidden:
+            # 游戏不在前台 / 不在遗器页时先不弹：等 _track 发现条件满足再显示
             self.show()
         return visible
+
+    def set_page_hidden(self, hidden: bool) -> None:
+        """门控说不在背包-遗器页 → 整块浮层收起来；回到页面再放出来。
+
+        以前不在页面时只把卡片内容换成一行「不在背包/遗器页」，结果站在地图、
+        光锥页、角色详情页时屏幕上一直挂着一块空卡片——比没有浮层更碍事。
+        """
+        if hidden == self._page_hidden:
+            return
+        self._page_hidden = hidden
+        if self._user_hidden:
+            return  # 用户自己藏了，别抢着弹出来
+        if hidden:
+            if self.isVisible():
+                self.hide()
+        elif is_foreground(self.win) and not self.isVisible():
+            self.show()
 
     def _track(self) -> None:
         if self._user_hidden:
             return
-        if not is_foreground(self.win):
-            if self.isVisible():
-                self.hide()
-            return
-        if not self.isVisible():
+        want = is_foreground(self.win) and not self._page_hidden
+        if want and not self.isVisible():
             self.show()
+        elif not want and self.isVisible():
+            self.hide()
+        if not want:
+            return
         left, top, width, height = window_rect(self.win)
         if (left, top, width, height) != (self.win.left, self.win.top,
                                           self.win.width, self.win.height):
@@ -863,6 +903,7 @@ def run(data_dir: Path, top_n: int | None = None, interval: float = 0.3,
     worker.pending.connect(lambda: card.set_pending(True))
     worker.settled.connect(lambda: card.set_pending(False))
     worker.absent.connect(card.show_absent)
+    worker.page_hidden.connect(overlay.set_page_hidden)
     worker.start()
 
     keys = HotKeys(int(overlay.winId()))

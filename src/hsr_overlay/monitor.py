@@ -168,6 +168,10 @@ class Monitor:
         # 光标移开又判「回来」→ 重读一次：一次没换件的鼠标移动换来一次重识别。
         self.gate_miss_after = max(1, gate_miss_after)
         self._gate_miss = 0
+        # 门控当前的判定结果：True=不在背包-遗器页。浮层靠它决定整块窗口藏不藏，
+        # 和 present 分开——present=False 还可能是「在页面上但读不出来」，
+        # 那种情况该显示错误提示，而不是把浮层整个藏掉让玩家以为程序挂了。
+        self.gate_blocked = False
         # 「画面变过、但这一件还没读过」。翻页太快被丢弃的帧全靠这个标记保住，
         # 否则下一轮帧差会说「没变化」而永远不读。
         self._dirty = False
@@ -328,6 +332,7 @@ class Monitor:
             if self._gate_miss < self.gate_miss_after:
                 return None  # 抖一下不算离开：不清卡片、不动签名
             self.present = False
+            self.gate_blocked = True
             self.last_note = "不在背包/遗器页"
             # 关键：**不清签名**。清掉的话，回到页面那一刻 `_sig is None` 会被
             # 当成「画面变了」，于是同一件遗器、光标刚从图标上挪开，也要重识别
@@ -336,6 +341,7 @@ class Monitor:
             self._dirty = True
             return None
         self._gate_miss = 0
+        self.gate_blocked = False
 
         sig = self._signature(first)
         # 「画面变了」和「上次没读完」必须分开问。连点翻页时上一轮多半因为还在动
@@ -447,3 +453,4 @@ class Monitor:
         self._dirty = False
         self.unsettled = 0
         self._gate_miss = 0
+        self.gate_blocked = False
